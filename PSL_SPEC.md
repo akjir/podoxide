@@ -178,7 +178,7 @@ newline         = "\n" | "\r\n" ;
 
 ## 5. Security & Resource Bounds
 
-To comply with `AGENTS.md` (`P-BOUND-ALLOC`, `P-NO-QUADRATIC`, `P-UTF8-LOOKAROUND`), the PSL parser in `src/io/psl/` MUST enforce the following deterministic limits using named constants. Every cardinality limit MUST be checked **before** scanning or allocating the $(N+1)$-th element:
+To comply with `AGENTS.md` and `rust-standards` (`P-BOUND-ALLOC`, `P-NO-QUADRATIC`, `P-UTF8-LOOKAROUND`), the PSL parser in `src/io/psl/` MUST enforce the following deterministic limits using named constants. Every cardinality limit MUST be checked **before** scanning or allocating the $(N+1)$-th element:
 
 | Constant Name          | Default Limit       | Purpose |
 | :--------------------- | :------------------ | :------ |
@@ -278,6 +278,6 @@ Whenever the user modifies `PSL_SPEC.md` or instructs you to change the PSL synt
    - Add or update positive test cases for new valid syntax and negative test cases for new error conditions (`M-DELIM-INJECT-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-FALLBACK-TESTS`).
    - Run `cargo test` to verify that the new/updated tests fail as expected against the old parser.
 3. **Update Parser Implementation (TDD Green Phase):**
-   - Modify the scanner and parser in `src/io/psl/` to satisfy the updated `PSL_SPEC.md` while strictly adhering to `AGENTS.md` layout and memory rules (`P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-BOUND-ALLOC`, `P-UTF8-LOOKAROUND`).
+   - Modify the scanner and parser in `src/io/psl/` to satisfy the updated `PSL_SPEC.md` while strictly adhering to `AGENTS.md` and `rust-standards` layout and memory rules (`P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-BOUND-ALLOC`, `P-UTF8-LOOKAROUND`).
 4. **Update Templates & Docs:** If the syntax change affects `pods.conf` or `*.pod` templates, update root templates and documentation per `update-documentation`.
 5. **Verify:** Run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` until all checks pass with zero warnings.

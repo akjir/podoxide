@@ -1,24 +1,31 @@
 ---
 name: podoxide-dev-workflow
-description: >-
-  Build, test, and develop Podoxide. Covers the edit-verify cycle and testing standards.
+description: Build, test, and develop Podoxide using strict Red-Green-Refactor TDD and AGENTS.md invariants. Covers the Podoxide edit-verify cycle and documentation synchronization.
 ---
 
 # Podoxide Development Workflow
 
-## 1. Edit-Build-Test Cycle
-1. **Verify Baseline:** Run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before editing files.
-2. **Edit (`AGENTS.md` Sections 1–3, `P-FILE-SIZE`):** Keep `mod.rs` files minimal (declarations, re-exports, constants, thin dispatchers) and place core logic in leaf `.rs` files kept around **400–500 lines** (`P-FILE-SIZE`):
-   - **Layout & Imports (`P-LICENSE-HEADER`):** Follow the 8-part vertical layout (verbatim GPL-3.0 header from `src/main.rs` + blank line + `//!` docs). Enforce `std::` then `crate::`, `self::`, `super::` import order (including in `mod tests`), single-module braces (`imports_granularity = Module`, no nested `::`), no production globs (`use ...::*;`), and direct type imports vs. module-qualified free functions.
-   - **Types & Docs (`P-FN-DOCS`, `P-NO-DEAD-CODE`):** Favor concrete types, named-field structs, and two-state enums over ambiguous `bool` parameters. Document every production item (`pub`, `pub(crate)`, private, and extracted helpers) with `///`; omit redundant `///` in `#[cfg(test)] mod tests`. Write only directly called items (or active `Ok(())` / `Default` compilation stubs).
-3. **Flatness, File Size, Readability & Allocation Gate (`P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-DISPATCH`, `P-NO-NESTED-LOOPS`, `P-LOOP-MODULARITY`, `P-FUNCTIONAL-COMBINATORS`, `P-ZERO-ALLOC`, `P-ZERO-COPY`, `P-BOUND-ALLOC`):** Refactor any violating block into small, alphabetically sorted, `///`-documented helper functions and split growing modules to stay near **400–500 lines** (`P-FILE-SIZE`):
-   - Enforce zero nested loops (`P-NO-NESTED-LOOPS`), indentation $\le 3$ levels (`P-FLAT-CONTROL-FLOW`), loop bodies $< 25$ lines (`P-LOOP-MODULARITY`), and dispatchers $< 40$ lines (`P-FLATTEN-DISPATCH`).
-   - Deconstruct `Option`/`Result` via `match`, `if let`, `?`, or `let ... else` (never check `.is_some()`/`.is_ok()` then unwrap). Prefer flat `for` loops calling a helper over complex combinator chains (`P-FUNCTIONAL-COMBINATORS`, `P-VERTICAL-CLARITY`).
-   - Eliminate avoidable loop allocations (`.to_string()`, `.to_owned()`, `.clone()`, `PathBuf::from()`, intermediate `.collect::<Vec<_>>()`), and check `MAX_*` bounds before scanning or allocating the $(N+1)$-th element (`P-BOUND-ALLOC`).
-4. **License, Documentation & Dead-Code Gate (`P-LICENSE-HEADER`, `P-FN-DOCS`, `P-NO-DEAD-CODE`):** Verify license headers, `//!` and `///` docs, and delete all orphaned functions, fields, variants, imports, `_unused` items, `#[allow(dead_code)]`, and obsolete unit tests.
+Follow `AGENTS.md` strictly throughout every step below. Always activate and enforce **`rust-standards`** (`.agents/skills/rust-standards/SKILL.md`) for all Rust (`.rs`) changes.
+
+## 1. Targeted Exploration & Architecture Checks
+- Use targeted `read_file` line ranges (`StartLine`/`EndLine`) on large files (`P-FILE-SIZE`).
+- Confirm layer boundaries (`src/error/`, `src/utilities/`, `src/io/`, `src/core/`, `src/core/modes/`) and `P-ACYCLIC-DAG` before editing shared types (`ARCHITECTURE.md`).
+- Reuse shared pure helpers from `src/utilities/{collection,format,path,string}.rs` instead of duplicating validation, UTF-8 clamping, control/BiDi sanitization, identifier checks, or path normalization.
+- Keep `[dependencies]` and `[dev-dependencies]` empty (`P-STDLIB-ONLY`).
+
+## 2. TDD Edit-Verify Cycle (`P-TDD-FIRST`)
+1. **Baseline:** Verify the repository passes `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before editing.
+2. **Red (Tests First; `P-TDD-FIRST`, `P-TEST-MIRROR`):**
+   - Add or update unit tests (`#[cfg(test)] mod tests`) and integration tests (`tests/`) per `rust-standards` Section 6 (no line-count caps, parallel-safe, semantic assertions with context strings).
+   - Cover all applicable `M-*` categories, including PSL delimiter/quote injection (`M-DELIM-INJECT-TESTS`), path edge cases (`M-PATH-EDGE-TESTS`), `MAX_*` bounds (`M-EXTREME-BOUND-TESTS`), fallback `_ =>` arms (`M-FALLBACK-TESTS`), and isolated filesystem, cursor, or mock executor tests (`M-IO-TESTS`).
+   - For `PSL_SPEC.md` changes, follow Spec-Driven TDD: update tests first and confirm expected failure via `cargo test` before changing `src/io/psl/`.
+3. **Green (Minimal Implementation):**
+   - Enforce **`rust-standards`** (7-part layout, strict ASCII imports, heap/allocation minimization, flat loops, safety, checked math, I/O/TOCTOU security) plus Podoxide-specific rules:
+     - `P-LICENSE-HEADER`: verbatim GPL-3.0 `//` comment block from `src/main.rs` + one blank line before `//!`.
+     - `P-IO-ISOLATION` & `P-PODMAN-API`: isolate `std::fs` and `std::process::Command` in `src/io/` and centralize all Podman CLI args and `"podman"` execution in `src/io/exec/podman/`.
+     - `PSL_SPEC.md` parity: unified single-pass scanner in `src/io/psl/` with identical post-token delimiter and block-header error kinds across bare, single-quoted, and double-quoted tokens.
+4. **Refactor (Memory, Security, Flatness & Clarity Gate):**
+   - Audit changes against `rust-standards` Sections 1 through 5 (heap/allocation efficiency, flat loops, `P-NO-DEAD-CODE`, `P-NO-IGNORE`) and verify `P-LICENSE-HEADER`.
+   - Never refactor, compress, or split existing production or test files solely to reduce line count (`P-FILE-SIZE`).
 5. **Test & Lint:** Run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` after every modification.
 6. **Sync Docs, Templates & Changelog:** Follow **`update-documentation`** (`USAGE.md`, `README.md`, `PSL_SPEC.md`, CLI help, `.pods-completion.bash`, `pods.conf`, `recipe.pod`, `ARCHITECTURE.md`, `AGENTS.md`) and **`changelog-updater`** (`CHANGELOG.md`).
-
-## 2. Testing Standards (`cargo test`)
-- **Coverage & Assertions:** Write unit and integration tests for every feature, parser routine, or bug fix. Use semantic assertions (`.contains()`) over exact-string matches, and include concise context strings in `assert!` / `assert_eq!` for loops, table-driven cases, and state transitions.
-- **Required Edge Cases (`AGENTS.md` Section 5):** Cover fallback `_ =>` arms (`M-FALLBACK-TESTS`), `MAX_*` bounds (`M-EXTREME-BOUND-TESTS`), PSL delimiter/quote injection (`M-DELIM-INJECT-TESTS`), path edge cases (`.` / `..` / hidden / multi-extension / empty; `M-PATH-EDGE-TESTS`), and isolated I/O/process tests via temp dirs, cursors, or mock executors (`M-IO-TESTS`).
