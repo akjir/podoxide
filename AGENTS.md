@@ -23,7 +23,7 @@ Enforce strict bottom-up module dependencies with zero circular imports (`P-ACYC
 ## 3. Rust Engineering Standards (Skill Delegation)
 - **Mandatory Skill Activation (`rust-standards`):** All work writing, editing, refactoring, optimizing, auditing, or testing Rust (`.rs`) code MUST activate [`.agents/skills/rust-standards/SKILL.md`](.agents/skills/rust-standards/SKILL.md) and enforce its full rule set (7-part layout and strict ASCII imports, heap/allocation minimization and memory/performance rules, zero deep/nested loops, `#![forbid(unsafe_code)]`, panic-free checked math, typed errors, deterministic state, TOCTOU/I/O security, and Rust testing standards).
 - **Podoxide-Specific Rust Rules:**
-  - **License Header (`P-LICENSE-HEADER`):** Place the verbatim GPL-3.0 `//` comment block from `src/main.rs` at the top of every `.rs` file, followed by one blank line before `//!` module docs.
+  - **License Header (`P-LICENSE-HEADER`):** Place the 2-line SPDX header (`// SPDX-License-Identifier: GPL-3.0-or-later` and `// Copyright (C) 2026 Stefan Stark`) at the top of every `.rs` file (and `#` equivalent in `.pods-completion.bash`), followed by one blank line before `//!` module docs.
   - **Zero-Dependency Imports (`P-STDLIB-ONLY`):** Keep `[dependencies]` and `[dev-dependencies]` empty (`std`-only). Library modules use two import groups (`std::`, then `crate::`/`self::`/`super::`); `src/main.rs` and integration tests use `std::` then `podoxide::`.
   - **Formatting Config:** Preserve `rustfmt.toml` (`edition = "2024"`, `tab_spaces = 4`, `max_width = 100`, Unix LF, `reorder_imports = false`).
 

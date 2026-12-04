@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
 # Bash completion for Podoxide (pods)
 
 _pods_comp_filter_and_sort() {

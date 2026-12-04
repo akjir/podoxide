@@ -41,7 +41,7 @@ Assume the assigned `.rs` file is flawed. Enforce **every section of `.agents/sk
 
 ### 2.4 Readability & Deterministic Layout
 1. **Rust Layout, Flat Loops & Docs (`rust-standards` Sections 1, 2 & 4):** Minimal `mod.rs`, 7-part leaf order, strict ASCII imports including `mod tests`, `imports_granularity = Module`, direct type imports vs. module-qualified free functions, zero nested/deep loops (`<= 3` indent, `< 25` lines loops, `< 40` lines dispatchers), `P-NO-ABBREV-VARS`, `P-FN-DOCS`. Never flag file line counts (`P-FILE-SIZE`).
-2. **Podoxide License Header (`P-LICENSE-HEADER`):** Verbatim GPL-3.0 `//` comment block from `src/main.rs` at the top of the file, followed by one blank line before `//!` module docs.
+2. **Podoxide License Header (`P-LICENSE-HEADER`):** 2-line SPDX header (`// SPDX-License-Identifier: GPL-3.0-or-later` and `// Copyright (C) 2026 Stefan Stark`) at the top of the file, followed by one blank line before `//!` module docs.
 
 ### 2.5 Code Efficiency
 1. **Dead Code, Ignores & Idioms (`rust-standards` Sections 1 & 4):** Enforce `P-NO-DEAD-CODE`, `P-NO-IGNORE`, `P-EXHAUSTIVE-MATCH`, `P-MASK-SAFE`, `Default`/`new()` delegation, `Display`/`FromStr`, and `#[must_use]`.

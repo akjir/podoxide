@@ -21,7 +21,7 @@ Follow `AGENTS.md` strictly throughout every step below. Always activate and enf
    - For `PSL_SPEC.md` changes, follow Spec-Driven TDD: update tests first and confirm expected failure via `cargo test` before changing `src/io/psl/`.
 3. **Green (Minimal Implementation):**
    - Enforce **`rust-standards`** (7-part layout, strict ASCII imports, heap/allocation minimization, flat loops, safety, checked math, I/O/TOCTOU security) plus Podoxide-specific rules:
-     - `P-LICENSE-HEADER`: verbatim GPL-3.0 `//` comment block from `src/main.rs` + one blank line before `//!`.
+     - `P-LICENSE-HEADER`: 2-line SPDX header (`// SPDX-License-Identifier: GPL-3.0-or-later` and `// Copyright (C) 2026 Stefan Stark`) + one blank line before `//!`.
      - `P-IO-ISOLATION` & `P-PODMAN-API`: isolate `std::fs` and `std::process::Command` in `src/io/` and centralize all Podman CLI args and `"podman"` execution in `src/io/exec/podman/`.
      - `PSL_SPEC.md` parity: unified single-pass scanner in `src/io/psl/` with identical post-token delimiter and block-header error kinds across bare, single-quoted, and double-quoted tokens.
 4. **Refactor (Memory, Security, Flatness & Clarity Gate):**
