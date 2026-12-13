@@ -16,7 +16,7 @@ use crate::core::update::{
 };
 use crate::error::{CliError, CliErrorKind, PodError};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::PullResult;
 
 /// Resolves targets from `context`, runs pod or container updates/pulls via `pull_image` with shared pull deduplication, and renders the grouped `Update Summary:` to `stdout`.
 ///
@@ -33,7 +33,7 @@ pub(crate) fn execute_update_with<W, E, P>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     let mut cache = PullCache::new();
     let mut no_container_inspect = |_: &str| None;
@@ -62,7 +62,7 @@ pub(crate) fn execute_update_with_inspectors<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {
@@ -86,7 +86,7 @@ fn execute_container_updates<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {
@@ -132,7 +132,7 @@ fn execute_pod_updates<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {
@@ -175,7 +175,7 @@ fn run_single_container_update<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {

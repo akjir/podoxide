@@ -25,6 +25,7 @@ pub use self::volume::{format_volume_mount, is_valid_volume_mount};
 pub struct Container {
     pub commands: Vec<String>,
     pub image: String,
+    pub image_line: usize,
     pub line: usize,
     pub name: String,
     pub options: Vec<String>,

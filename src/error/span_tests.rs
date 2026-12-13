@@ -46,6 +46,45 @@ fn token_span_resolution_handles_empty_escaped_and_colliding_tokens() {
         .with_diagnostic("    simulate simulate\n", "./pods.conf");
     assert_eq!(invalid_boolean.diagnostic.as_ref().unwrap().col_number, 14);
 
+    let multi_eq_double = ConfigError::with_token(ConfigErrorKind::InvalidGroupTarget, 1, "a=b=c")
+        .with_diagnostic("        all valid_recipe a=b=\"c\"\n", "./pods.conf");
+    let multi_eq_double_diag = multi_eq_double.diagnostic.as_ref().unwrap();
+    assert_eq!(
+        multi_eq_double_diag.col_number, 26,
+        "multi-'=' double-quoted token must highlight the offending argument, got {multi_eq_double_diag:?}"
+    );
+    assert_eq!(
+        multi_eq_double_diag.annotation_carets,
+        "                         ^^^^^^^"
+    );
+
+    let multi_eq_single = ConfigError::with_token(ConfigErrorKind::InvalidGroupTarget, 1, "a=b=c")
+        .with_diagnostic("        all valid_recipe a=b='c'\n", "./pods.conf");
+    let multi_eq_single_diag = multi_eq_single.diagnostic.as_ref().unwrap();
+    assert_eq!(multi_eq_single_diag.col_number, 26);
+    assert_eq!(
+        multi_eq_single_diag.annotation_carets,
+        "                         ^^^^^^^"
+    );
+
+    let multi_eq_escaped =
+        RecipeError::with_token(RecipeErrorKind::InvalidOption, 1, "--env=FOO=bad\nval")
+            .with_diagnostic("    option --ok --env=FOO=\"bad\\nval\"\n", "./recipe.pod");
+    let multi_eq_escaped_diag = multi_eq_escaped.diagnostic.as_ref().unwrap();
+    assert_eq!(multi_eq_escaped_diag.col_number, 17);
+    assert_eq!(
+        multi_eq_escaped_diag.annotation_carets,
+        "                ^^^^^^^^^^^^^^^^^^^^"
+    );
+
+    let leading_eq_quote = ConfigError::with_token(ConfigErrorKind::InvalidGroupTarget, 1, "=c")
+        .with_diagnostic("        all =\"c\"\n", "./pods.conf");
+    assert_eq!(
+        leading_eq_quote.diagnostic.as_ref().unwrap().col_number,
+        9,
+        "leading '=' before quote is not a valid assigned-quote token"
+    );
+
     assert!(!unescaped_double_quote_matches("plain", "plain"));
     assert!(unescaped_double_quote_matches(
         "a\\nb\\rc\\td\\\"e\\\\f",

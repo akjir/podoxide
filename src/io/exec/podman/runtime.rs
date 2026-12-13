@@ -69,6 +69,32 @@ impl PullOutcome {
     }
 }
 
+/// Result of executing `podman pull`, pairing [`PullOutcome`] with the post-pull local image ID when available.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PullResult {
+    pub image_id: Option<String>,
+    pub outcome: PullOutcome,
+}
+
+impl PullResult {
+    /// Creates a [`PullResult`] from `outcome` and an optional post-pull local `image_id`.
+    #[inline]
+    #[must_use]
+    pub const fn new(outcome: PullOutcome, image_id: Option<String>) -> Self {
+        Self { image_id, outcome }
+    }
+
+    /// Creates a [`PullResult`] with `outcome` and no cached local image ID.
+    #[inline]
+    #[must_use]
+    pub const fn from_outcome(outcome: PullOutcome) -> Self {
+        Self {
+            image_id: None,
+            outcome,
+        }
+    }
+}
+
 /// Executes `podman exec [-it|-i] [-u <user>] <container_name> <command...>` and returns its [`ExecOutcome`].
 ///
 /// # Errors
@@ -152,6 +178,22 @@ pub fn pull_image<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<PullOutcome, PodError> {
+    pull_image_with_id(image_reference, prefix, simulate, stdout, stderr)
+        .map(|result| result.outcome)
+}
+
+/// Executes `podman pull <image_reference>` while displaying progress and returns both [`PullOutcome`] and the post-pull local image ID.
+///
+/// # Errors
+///
+/// Returns [`PodError`] if `image_reference` is invalid or spawning `podman pull` fails.
+pub fn pull_image_with_id<W: Write, E: Write>(
+    image_reference: &str,
+    prefix: &str,
+    simulate: bool,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<PullResult, PodError> {
     let mut query_id = query::query_image_id;
     let mut run_spinner = |arguments: &[&str],
                            line_prefix: &str,
@@ -261,7 +303,7 @@ fn pull_image_with<W, E, Q, R>(
     run_spinner: &mut R,
     stdout: &mut W,
     stderr: &mut E,
-) -> Result<PullOutcome, PodError>
+) -> Result<PullResult, PodError>
 where
     W: Write,
     E: Write,
@@ -289,7 +331,7 @@ where
             stdout,
             stderr,
         )?;
-        return Ok(PullOutcome::Simulated);
+        return Ok(PullResult::from_outcome(PullOutcome::Simulated));
     }
     let pull_prefix = if prefix.is_empty() {
         Cow::Owned(format!("Trying to pull {image_reference}... "))
@@ -298,6 +340,7 @@ where
     };
     let before_id = query_id(image_reference);
     let mut outcome = PullOutcome::Failed;
+    let mut pulled_image_id = None;
     let mut resolve = |status: ExecOutcome| {
         let after_id = if status == ExecOutcome::Succeeded {
             query_id(image_reference)
@@ -305,6 +348,7 @@ where
             None
         };
         outcome = resolve_pull_outcome(status, before_id.as_deref(), after_id.as_deref());
+        pulled_image_id = after_id;
         outcome.spinner_suffix()
     };
     run_spinner(
@@ -315,7 +359,7 @@ where
         stdout,
         stderr,
     )?;
-    Ok(outcome)
+    Ok(PullResult::new(outcome, pulled_image_id))
 }
 
 /// Evaluates [`PullOutcome`] from the process exit status and before/after local image IDs.

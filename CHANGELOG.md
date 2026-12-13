@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Reduce redundant Podman inspection calls during container connection checks and stale-image update detection.
+- Reduce memory allocations and directory metadata lookups during status table rendering, image prune previews, recipe scanning, and command parsing.
+
+### Fixed
+
+- Fix diagnostic span highlighting for quoted flag assignments containing multiple `=` characters.
+- Include the offending file path and report an I/O size-limit error when reading configuration or recipe files larger than 1 MiB.
+- Report non-regular recipe paths consistently as errors across configuration inspection, recipe listing, and status views instead of `Not Found`.
+- Point recipe validation diagnostics for unresolved command targets and invalid combined registry/image references to the offending directive line and argument.
+- Suppress Bash tab-completion suggestions for mutually exclusive and mode-incompatible flag combinations, including `--config` arguments in `init` mode.
+- Ignore malformed image records with empty identifiers when scanning prunable container images.
+
 ## [1.0.0] - 2026-11-26
 
 ### Added

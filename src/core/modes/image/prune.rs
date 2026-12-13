@@ -221,6 +221,9 @@ fn parse_candidate_record<'a>(
 fn parse_image_record(record: &str) -> Option<ImageRecord<'_>> {
     let (id, rest) = record.split_once(FIELD_DELIMITER)?;
     let (long_id, rest) = rest.split_once(FIELD_DELIMITER)?;
+    if id.is_empty() && long_id.is_empty() {
+        return None;
+    }
     let (repository, rest) = rest.split_once(FIELD_DELIMITER)?;
     let (tag, rest) = rest.split_once(FIELD_DELIMITER)?;
     let (size, rest) = rest.split_once(FIELD_DELIMITER)?;

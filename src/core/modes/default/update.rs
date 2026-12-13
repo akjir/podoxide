@@ -40,7 +40,7 @@ pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let mut cache = PullCache::new();
-    let mut pull_image = podman::pull_image;
+    let mut pull_image = podman::pull_image_with_id;
     let simulate = context.config.simulate;
     let mut query_container = |container_name: &str| {
         if simulate {

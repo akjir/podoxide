@@ -474,4 +474,23 @@ fn completion_suppresses_cli_rejected_combinations_and_duplicates() {
         vec![String::from("prune")],
         "image --all must only suggest prune"
     );
+
+    for (words, cword) in [
+        (&["pods", "--force", "--preview", ""][..], 3),
+        (&["pods", "image", "--force", "--preview", ""][..], 4),
+        (&["pods", "image", "--force", "--preview", "-"][..], 4),
+        (&["pods", "init", "--config", ""][..], 3),
+        (&["pods", "init", "--config", "=", ""][..], 4),
+        (&["pods", "init", "--config", "="][..], 3),
+        (&["pods", "init", "--config="][..], 2),
+        (&["pods", "--full", "recipe", ""][..], 3),
+        (&["pods", "--since=1h", "up", ""][..], 3),
+        (&["pods", "--all", "config", ""][..], 3),
+        (&["pods", "--preview", "logs", ""][..], 3),
+    ] {
+        assert!(
+            run_completion(&workspace, words, cword).is_empty(),
+            "CLI-rejected combination must produce no completions for {words:?}"
+        );
+    }
 }

@@ -226,15 +226,21 @@ fn validate_and_resolve_containers(
 /// Verifies that every `command.container` reference in `recipe.pod.commands` resolves to a declared container.
 fn validate_command_targets(recipe: &Recipe) -> Result<(), RecipeError> {
     for command in recipe.pod.commands.values() {
-        if let Err(mut error) = recipe.resolve_container_index(&command.container) {
-            let line = if command.line == 0 {
-                recipe.pod.line
-            } else {
-                command.line
-            };
-            error.line = (line > 0).then_some(line);
-            return Err(error);
+        let Err(mut error) = recipe.resolve_container_index(&command.container) else {
+            continue;
+        };
+        let line = if command.container_line > 0 {
+            command.container_line
+        } else if command.line > 0 {
+            command.line
+        } else {
+            recipe.pod.line
+        };
+        error.line = (line > 0).then_some(line);
+        if command.container_line > 0 {
+            error = error.with_arg_index(1);
         }
+        return Err(error);
     }
     Ok(())
 }
@@ -285,7 +291,7 @@ fn validate_pod_command(
             &command.execute,
         ));
     }
-    let _ = tokenizer::validate_execute_tokens(&command.execute, key, line)?;
+    tokenizer::validate_execute_syntax(&command.execute, key, line)?;
     if !command.description.is_empty() && !string::is_valid_text(&command.description) {
         return Err(RecipeError::at_line_or_none(
             RecipeErrorKind::InvalidCommand,

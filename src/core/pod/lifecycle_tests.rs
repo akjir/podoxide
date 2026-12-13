@@ -9,7 +9,7 @@ use crate::core::log;
 use crate::core::recipe::Recipe;
 use crate::core::update::UpdateAction;
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 use super::update_tests::run_update_no_inspect;
 use super::{
     Pod, PodCommand, create, create_with, down, down_with, pull, pull_with, reload, reload_with,
@@ -206,7 +206,7 @@ fn pod_composite_lifecycles_up_down_restart_reload_pull_update() {
     let mut unchanged_pull =
         |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
             log::write_print(out, &format!("{prefix}Up to date."));
-            Ok(PullOutcome::UpToDate)
+            Ok(PullResult::from_outcome(PullOutcome::UpToDate))
         };
     let up_to_date_result = run_update_no_inspect(
         &recipe,
@@ -235,10 +235,10 @@ fn pod_composite_lifecycles_up_down_restart_reload_pull_update() {
         |image_ref: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
             if image_ref == "obey.io/order:2" {
                 log::write_print(out, &format!("{prefix}Updated."));
-                Ok(PullOutcome::Updated)
+                Ok(PullResult::from_outcome(PullOutcome::Updated))
             } else {
                 log::write_print(out, &format!("{prefix}Up to date."));
-                Ok(PullOutcome::UpToDate)
+                Ok(PullResult::from_outcome(PullOutcome::UpToDate))
             }
         };
     let partial_result = run_update_no_inspect(
@@ -260,13 +260,13 @@ fn pod_composite_lifecycles_up_down_restart_reload_pull_update() {
         |image_ref: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
             if image_ref == "obey.io/order:2" {
                 log::write_print(out, &format!("{prefix}Updated."));
-                Ok(PullOutcome::Updated)
+                Ok(PullResult::from_outcome(PullOutcome::Updated))
             } else if image_ref == "custom.io/order:3" {
                 log::write_print(out, &format!("{prefix}Failed."));
-                Ok(PullOutcome::Failed)
+                Ok(PullResult::from_outcome(PullOutcome::Failed))
             } else {
                 log::write_print(out, &format!("{prefix}Up to date."));
-                Ok(PullOutcome::UpToDate)
+                Ok(PullResult::from_outcome(PullOutcome::UpToDate))
             }
         };
     let failed_result = run_update_no_inspect(

@@ -9,9 +9,9 @@ use std::io::{self, Write};
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
 use super::{
-    ExecContainer, PodLogs, PullOutcome, SHELL_FALLBACK_COMMAND, build_container_exec_args,
-    build_pod_logs_args, exec_container, logs_pod, pull_image, pull_image_with,
-    resolve_pull_outcome, should_use_log_color,
+    ExecContainer, PodLogs, PullOutcome, PullResult, SHELL_FALLBACK_COMMAND,
+    build_container_exec_args, build_pod_logs_args, exec_container, logs_pod, pull_image,
+    pull_image_with, resolve_pull_outcome, should_use_log_color,
 };
 
 #[test]
@@ -397,7 +397,7 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
         Ok(())
     };
     let mut updated_out = Vec::new();
-    let updated_outcome = pull_image_with(
+    let updated_result = pull_image_with(
         "docker.io/alpine:latest",
         "",
         false,
@@ -407,7 +407,10 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(updated_outcome, PullOutcome::Updated);
+    assert_eq!(
+        updated_result,
+        PullResult::new(PullOutcome::Updated, Some(String::from("sha256:new")))
+    );
     assert_eq!(
         String::from_utf8(updated_out).unwrap(),
         "Trying to pull docker.io/alpine:latest... Updated.\n"
@@ -425,7 +428,7 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
         Ok(())
     };
     let mut failed_out = Vec::new();
-    let failed_outcome = pull_image_with(
+    let failed_result = pull_image_with(
         "docker.io/alpine:latest",
         "  Pull 'app'... ",
         false,
@@ -435,7 +438,7 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(failed_outcome, PullOutcome::Failed);
+    assert_eq!(failed_result, PullResult::from_outcome(PullOutcome::Failed));
     assert_eq!(
         String::from_utf8(failed_out).unwrap(),
         "  Pull 'app'... Failed.\n"

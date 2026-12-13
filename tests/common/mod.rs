@@ -92,6 +92,9 @@ case "$cmd" in
             exit "${MOCK_PODMAN_CONTAINER_EXISTS_EXIT:-0}"
         fi
         if [ "$sub" = "inspect" ]; then
+            if [ "${MOCK_PODMAN_CONTAINER_EXISTS_EXIT:-0}" != "0" ]; then
+                exit 125
+            fi
             for arg in "$@"; do
                 if [ "$arg" = "{{.State.Status}}" ]; then
                     printf '%s\n' "${MOCK_PODMAN_CONTAINER_STATUS:-running}"

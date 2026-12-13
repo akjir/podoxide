@@ -315,7 +315,10 @@ fn execute_with_rejects_invalid_commands_and_missing_parameters() {
     match container_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
-            assert_eq!(recipe_error.line, Some(5));
+            assert_eq!(recipe_error.line, Some(6));
+            let diag = recipe_error.diagnostic.as_ref().unwrap();
+            assert_eq!(diag.line_number, 6);
+            assert_eq!(diag.col_number, 19);
         }
         other => panic!("expected PodError::Recipe(ContainerNotFound), got {other:?}"),
     }

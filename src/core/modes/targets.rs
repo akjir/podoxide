@@ -141,12 +141,9 @@ pub(crate) fn expand_pod_targets(context: &Context) -> Result<Vec<String>, PodEr
     context.config.expand_targets(&context.parameters)
 }
 
-/// Checks whether `<recipe_name>.pod` exists on disk and validates it via [`Recipe::inspect`].
+/// Loads and validates `<recipe_name>.pod` via [`Recipe::inspect`], classifying missing files separately from validation or I/O errors.
 #[must_use]
 pub(crate) fn inspect_recipe(config: &Config, recipe_name: &str) -> RecipeInspection {
-    if !Recipe::file_exists(&config.recipes.path, recipe_name) {
-        return RecipeInspection::NotFound;
-    }
     match Recipe::inspect(config, recipe_name) {
         Ok(recipe) => RecipeInspection::Ok(Box::new(recipe)),
         Err(PodError::Recipe(ref error)) if error.kind == RecipeErrorKind::NotFound => {

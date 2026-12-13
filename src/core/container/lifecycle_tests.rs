@@ -12,7 +12,7 @@ use crate::core::pod::Pod;
 use crate::core::update::{ContainerUpdateResult, PullCache, PullRunner, UpdateAction, UpdateRunners};
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 use super::lifecycle::create_with_pod_check;
 use super::{
     Container, VolumeMount, create, create_with, down, down_with, pull, pull_with, pull_with_cache,
@@ -28,7 +28,7 @@ fn run_update_no_inspect<P>(
     stderr: &mut Vec<u8>,
 ) -> Result<ContainerUpdateResult, PodError>
 where
-    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullResult, PodError>,
 {
     let mut cache = PullCache::new();
     let mut no_container = |_: &str| None;
@@ -250,9 +250,9 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
                                _: bool,
                                out: &mut Vec<u8>,
                                _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         log::write_print(out, &format!("{prefix}Up to date."));
-        Ok(PullOutcome::UpToDate)
+        Ok(PullResult::from_outcome(PullOutcome::UpToDate))
     };
 
     // Container running sha256:old while pulled image is sha256:new -> detected as stale & reloaded.
@@ -303,11 +303,24 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
     let mut current_cache = PullCache::new();
     let mut current_out = Vec::new();
     let mut current_err = Vec::new();
+    let mut current_pull = |_: &str,
+                            prefix: &str,
+                            _: bool,
+                            out: &mut Vec<u8>,
+                            _: &mut Vec<u8>|
+     -> Result<PullResult, PodError> {
+        log::write_print(out, &format!("{prefix}Up to date."));
+        Ok(PullResult::new(
+            PullOutcome::UpToDate,
+            Some(String::from("sha256:new")),
+        ))
+    };
     let mut query_current_container = |_: &str| Some(String::from("sha256:new"));
-    let mut query_same_image = |_: &str| Some(String::from("sha256:new"));
+    let mut query_same_image =
+        |_: &str| panic!("seeded post-pull image ID must skip redundant query_image");
     let mut current_runners = UpdateRunners {
         cache: &mut current_cache,
-        pull_image: &mut up_to_date_pull,
+        pull_image: &mut current_pull,
         query_container_image: &mut query_current_container,
         query_image: &mut query_same_image,
     };
@@ -360,9 +373,9 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
                                _: bool,
                                out: &mut Vec<u8>,
                                _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         log::write_print(out, &format!("{prefix}Up to date."));
-        Ok(PullOutcome::UpToDate)
+        Ok(PullResult::from_outcome(PullOutcome::UpToDate))
     };
     let up_to_date_result = run_update_no_inspect(
         &container,
@@ -390,9 +403,9 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
                            _: bool,
                            out: &mut Vec<u8>,
                            _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         log::write_print(out, &format!("{prefix}Failed."));
-        Ok(PullOutcome::Failed)
+        Ok(PullResult::from_outcome(PullOutcome::Failed))
     };
     let failed_result = run_update_no_inspect(
         &container,
@@ -443,9 +456,9 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
                             _: bool,
                             out: &mut Vec<u8>,
                             _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         log::write_print(out, &format!("{prefix}Updated."));
-        Ok(PullOutcome::Updated)
+        Ok(PullResult::from_outcome(PullOutcome::Updated))
     };
     let changed_result = run_update_no_inspect(
         &container,

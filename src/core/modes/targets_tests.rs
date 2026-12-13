@@ -312,6 +312,14 @@ fn inspect_recipe_split_spec_and_list_unreferenced_cover_edge_cases() {
     assert!(matches!(missing_inspected, RecipeInspection::NotFound));
     assert_eq!(missing_inspected.status().badge(), "[NOT FOUND]");
 
+    std_fs::create_dir_all(recipes_dir.join("dir_recipe.pod")).unwrap();
+    let dir_inspected = inspect_recipe(&config, "dir_recipe");
+    assert!(
+        matches!(dir_inspected, RecipeInspection::Error),
+        "directory named *.pod must report Error rather than NotFound, got {dir_inspected:?}"
+    );
+    assert_eq!(dir_inspected.status().badge(), "[ERROR]");
+
     let referenced = BTreeSet::from(["alpha", "broken"]);
     let (total, unreferenced) = list_unreferenced_recipes(&recipes_dir, &referenced)
         .unwrap()

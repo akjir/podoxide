@@ -18,7 +18,7 @@ use std::process;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::error::{PodError, PslError, PslErrorKind};
+use crate::error::PodError;
 use crate::io::psl::MAX_FILE_BYTES;
 use crate::utilities::path;
 use super::path_resolve;
@@ -206,8 +206,8 @@ pub fn list_directory(
 ///
 /// # Errors
 ///
-/// Returns [`PodError::Io`] if opening, verifying, or reading `target_path` fails, or [`PodError::Psl`]
-/// with [`PslErrorKind::LimitExceeded`] if the file size exceeds [`MAX_FILE_BYTES`].
+/// Returns [`PodError::Io`] if opening, verifying, or reading `target_path` fails, including
+/// [`io::ErrorKind::FileTooLarge`] when the file size exceeds [`MAX_FILE_BYTES`].
 pub fn read_file(target_path: &Path) -> Result<String, PodError> {
     let working_path = path_resolve::resolve_working_path(target_path);
     let file = OpenOptions::new()
@@ -220,10 +220,7 @@ pub fn read_file(target_path: &Path) -> Result<String, PodError> {
         .map_err(|error| io_path_error(target_path, error))?;
     ensure_regular_file(target_path, &metadata)?;
     if metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err(PodError::from(PslError::new(
-            PslErrorKind::LimitExceeded,
-            1,
-        )));
+        return Err(file_size_limit_error(target_path));
     }
     let initial_capacity = usize::try_from(metadata.len()).unwrap_or(INITIAL_FILE_CAPACITY);
     read_bounded_utf8(target_path, file, initial_capacity)
@@ -272,6 +269,13 @@ fn collect_matching_entry(
         return Err(directory_limit_error());
     }
     let entry = entry_result.map_err(|error| io_path_error(directory_path, error))?;
+    let file_name = entry.file_name();
+    let Some(name_str) = file_name.to_str() else {
+        return Ok(());
+    };
+    if !path::matches_extension(name_str, extension) {
+        return Ok(());
+    }
     let file_type = entry
         .file_type()
         .map_err(|error| io_path_error(&entry.path(), error))?;
@@ -279,13 +283,6 @@ fn collect_matching_entry(
         || (file_type.is_symlink()
             && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_file()));
     if !is_regular_file {
-        return Ok(());
-    }
-    let file_name = entry.file_name();
-    let Some(name_str) = file_name.to_str() else {
-        return Ok(());
-    };
-    if !path::matches_extension(name_str, extension) {
         return Ok(());
     }
     entries.push(name_str.to_owned());
@@ -323,6 +320,17 @@ fn ensure_regular_file(target_path: &Path, metadata: &Metadata) -> Result<(), Po
     Ok(())
 }
 
+/// Creates a [`PodError::Io`] with [`io::ErrorKind::FileTooLarge`] annotated with `target_path`.
+fn file_size_limit_error(target_path: &Path) -> PodError {
+    io_path_error(
+        target_path,
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("file size exceeds maximum limit of {MAX_FILE_BYTES} bytes"),
+        ),
+    )
+}
+
 /// Creates a [`PodError::Io`] indicating that `target_path` is not a valid regular-file write target.
 fn invalid_target_error(target_path: &Path) -> PodError {
     PodError::from(io::Error::new(
@@ -358,10 +366,7 @@ fn read_bounded_utf8<R: Read>(
         .read_to_end(&mut bytes)
         .map_err(|error| io_path_error(target_path, error))?;
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(PodError::from(PslError::new(
-            PslErrorKind::LimitExceeded,
-            1,
-        )));
+        return Err(file_size_limit_error(target_path));
     }
     String::from_utf8(bytes).map_err(|error| {
         io_path_error(

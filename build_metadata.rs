@@ -9,8 +9,34 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-/// Git metadata paths tracked for incremental rebuilds when present on disk.
-const GIT_RERUN_TARGETS: [&str; 4] = ["HEAD", "index", "packed-refs", "refs"];
+/// Arguments for resolving all tracked Git metadata paths and the short `HEAD` hash in one `git rev-parse` invocation.
+const GIT_HEAD_AND_PATH_ARGS: [&str; 11] = [
+    "rev-parse",
+    "--git-path",
+    "HEAD",
+    "--git-path",
+    "index",
+    "--git-path",
+    "packed-refs",
+    "--git-path",
+    "refs",
+    "--short",
+    "HEAD",
+];
+/// Arguments for resolving all tracked Git metadata paths in one `git rev-parse` invocation.
+const GIT_PATH_REV_PARSE_ARGS: [&str; 9] = [
+    "rev-parse",
+    "--git-path",
+    "HEAD",
+    "--git-path",
+    "index",
+    "--git-path",
+    "packed-refs",
+    "--git-path",
+    "refs",
+];
+/// Number of Git metadata paths tracked for Cargo rerun directives.
+const GIT_RERUN_TARGET_COUNT: usize = 4;
 /// Repository source and embedded template paths tracked inside Git checkouts so unstaged edits refresh `.dev` metadata.
 const WORKTREE_RERUN_TARGETS: [&str; 4] = ["Cargo.toml", "pods.conf", "recipe.pod", "src"];
 
@@ -84,7 +110,11 @@ pub(crate) fn write_version_metadata<W: Write>(
     writer: &mut W,
 ) -> io::Result<()> {
     let commit_count = query_git_commit_count(working_dir);
-    let commit_hash = query_git_commit_hash(working_dir);
+    let (commit_hash, git_paths) = if commit_count.is_some() {
+        query_git_head_and_paths(working_dir)
+    } else {
+        (None, collect_git_rerun_paths(working_dir))
+    };
     let worktree_state = if commit_count.is_some() || commit_hash.is_some() {
         detect_worktree_state(working_dir)
     } else {
@@ -104,7 +134,6 @@ pub(crate) fn write_version_metadata<W: Write>(
     writeln!(writer, "cargo::rerun-if-changed=build.rs")?;
     writeln!(writer, "cargo::rerun-if-changed=build_metadata.rs")?;
 
-    let git_paths = collect_git_rerun_paths(working_dir);
     if git_paths.is_empty() {
         return Ok(());
     }
@@ -119,18 +148,29 @@ pub(crate) fn write_version_metadata<W: Write>(
     Ok(())
 }
 
-/// Resolves existing Git metadata paths relative to `working_dir` for Cargo rerun tracking.
-fn collect_git_rerun_paths(working_dir: &Path) -> Vec<String> {
-    let mut paths = Vec::with_capacity(GIT_RERUN_TARGETS.len());
-    for git_target in GIT_RERUN_TARGETS {
-        let Some(resolved) = resolve_git_path(working_dir, git_target) else {
+/// Filters parsed `git rev-parse --git-path` output lines to paths that exist on disk under `working_dir`.
+fn collect_existing_git_paths<'a, I>(working_dir: &Path, lines: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut paths = Vec::with_capacity(GIT_RERUN_TARGET_COUNT);
+    for line in lines {
+        let Some(resolved) = parse_git_path(line) else {
             continue;
         };
-        if working_dir.join(&resolved).exists() {
-            paths.push(resolved);
+        if working_dir.join(resolved).exists() {
+            paths.push(resolved.to_owned());
         }
     }
     paths
+}
+
+/// Resolves existing Git metadata paths relative to `working_dir` in a single `git rev-parse` call.
+fn collect_git_rerun_paths(working_dir: &Path) -> Vec<String> {
+    let Some(output) = run_git_stdout(working_dir, &GIT_PATH_REV_PARSE_ARGS) else {
+        return Vec::new();
+    };
+    collect_existing_git_paths(working_dir, output.lines())
 }
 
 /// Returns whether the Git working tree at `working_dir` has uncommitted or untracked changes.
@@ -150,16 +190,19 @@ fn query_git_commit_count(working_dir: &Path) -> Option<String> {
     parse_git_commit_count(&output).map(str::to_owned)
 }
 
-/// Queries Git for the short commit hash of `HEAD` in `working_dir`.
-fn query_git_commit_hash(working_dir: &Path) -> Option<String> {
-    let output = run_git_stdout(working_dir, &["rev-parse", "--short", "HEAD"])?;
-    parse_git_commit_hash(&output).map(str::to_owned)
-}
-
-/// Resolves a Git metadata path such as `HEAD` or `packed-refs` via `git rev-parse --git-path`.
-fn resolve_git_path(working_dir: &Path, git_target: &str) -> Option<String> {
-    let output = run_git_stdout(working_dir, &["rev-parse", "--git-path", git_target])?;
-    parse_git_path(&output).map(str::to_owned)
+/// Queries the existing Git metadata paths and short `HEAD` hash in a single `git rev-parse` call.
+fn query_git_head_and_paths(working_dir: &Path) -> (Option<String>, Vec<String>) {
+    let Some(output) = run_git_stdout(working_dir, &GIT_HEAD_AND_PATH_ARGS) else {
+        return (None, collect_git_rerun_paths(working_dir));
+    };
+    let mut lines = output.lines();
+    let paths =
+        collect_existing_git_paths(working_dir, lines.by_ref().take(GIT_RERUN_TARGET_COUNT));
+    let commit_hash = lines
+        .next()
+        .and_then(parse_git_commit_hash)
+        .map(str::to_owned);
+    (commit_hash, paths)
 }
 
 /// Executes `git` with `arguments` in `working_dir` and returns UTF-8 stdout on zero exit status.

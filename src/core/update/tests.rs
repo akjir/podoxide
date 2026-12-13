@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 use super::summary::{format_pod_detail_entry, format_pod_label};
 use super::{
     ContainerPullRecord, IndentedWriter, MAX_SUMMARY_ENTRIES, POD_INDENT, PodUpdateResult,
@@ -75,9 +75,15 @@ fn format_helpers_pull_cache_and_indented_writer_handle_edge_cases() {
     );
 
     let mut cache = PullCache::new();
-    cache.record_outcome("docker.io/postgres:16", PullOutcome::Simulated);
+    cache.record_pull(
+        "docker.io/postgres:16",
+        &PullResult::new(PullOutcome::Simulated, Some(String::from("sha256:sim"))),
+    );
     assert_eq!(cache.get_outcome("docker.io/postgres:16"), None);
-    cache.record_outcome("docker.io/postgres:16", PullOutcome::Updated);
+    cache.record_pull(
+        "docker.io/postgres:16",
+        &PullResult::from_outcome(PullOutcome::Updated),
+    );
     assert_eq!(
         cache.get_outcome("docker.io/postgres:16"),
         Some(PullOutcome::Updated)
@@ -100,6 +106,19 @@ fn format_helpers_pull_cache_and_indented_writer_handle_edge_cases() {
         Some("sha256:abc")
     );
     assert_eq!(query_calls, 1);
+
+    cache.record_pull(
+        "docker.io/redis:7",
+        &PullResult::new(PullOutcome::UpToDate, Some(String::from("sha256:seeded"))),
+    );
+    assert_eq!(
+        cache
+            .image_id("docker.io/redis:7", &mut |_| panic!(
+                "seeded image ID must avoid redundant inspect query"
+            ))
+            .as_deref(),
+        Some("sha256:seeded")
+    );
 
     let mut buffer = Vec::new();
     {

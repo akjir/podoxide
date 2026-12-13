@@ -91,6 +91,7 @@ fn apply_command_directive(
                 SEEN_COMMAND_CONTAINER,
                 kind,
             )?;
+            command.container_line = directive.line;
         }
         "description" => {
             command.description = directives::parse_unique_text_directive(
@@ -107,7 +108,7 @@ fn apply_command_directive(
                 SEEN_COMMAND_EXECUTE,
                 kind,
             )?;
-            let _ = tokenizer::validate_execute_tokens(&execute, &execute, directive.line)?;
+            tokenizer::validate_execute_syntax(&execute, &execute, directive.line)?;
             command.execute = execute;
         }
         "user" => {
@@ -157,7 +158,10 @@ fn apply_container_directive(
             directive,
             RecipeErrorKind::InvalidCommand,
         )?,
-        "image" => container.image = directives::parse_unique_image_directive(directive, seen)?,
+        "image" => {
+            container.image = directives::parse_unique_image_directive(directive, seen)?;
+            container.image_line = directive.line;
+        }
         "option" => directives::parse_option_directive(&mut container.options, directive)?,
         "registry" => {
             container.registry = directives::parse_unique_registry_directive(

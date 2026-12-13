@@ -62,12 +62,17 @@ fn exec_command<W: Write, E: Write>(
         recipe
             .resolve_container_name(&command.container)
             .map_err(|mut error| {
-                let line = if command.line == 0 {
-                    recipe.pod.line
-                } else {
+                let line = if command.container_line > 0 {
+                    command.container_line
+                } else if command.line > 0 {
                     command.line
+                } else {
+                    recipe.pod.line
                 };
                 error.line = (line > 0).then_some(line);
+                if command.container_line > 0 {
+                    error = error.with_arg_index(1);
+                }
                 error
             })?;
     let prefix = format!(

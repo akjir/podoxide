@@ -6,8 +6,9 @@
 use std::io::Write;
 use std::iter;
 
-use crate::core::log;
+use crate::core::log::{self, MAX_LOG_MESSAGE_BYTES};
 use crate::utilities::format::{self, MAX_FORMATTED_LINE_BYTES};
+use crate::utilities::string;
 
 const BULLET_PREFIX: &str = "  - ";
 const CREATED_WRAPPER_CHARS: usize = 3;
@@ -46,9 +47,14 @@ pub(super) fn write_preview_results<W: Write>(
     };
     let layout = compute_preview_layout(entries, &reclaimable);
     log::write_print(stdout, "Images to be pruned:");
+    let mut line_buffer = String::with_capacity(
+        layout
+            .separator_width
+            .min(MAX_LOG_MESSAGE_BYTES)
+            .saturating_add(1),
+    );
     for entry in entries {
-        let line = format_preview_entry(entry, layout);
-        log::write_print(stdout, &line);
+        write_preview_entry(&mut line_buffer, entry, layout, stdout);
     }
     let separator = "-".repeat(layout.separator_width);
     log::write_print(stdout, &separator);
@@ -89,24 +95,46 @@ fn compute_preview_layout(entries: &[PreviewEntry], reclaimable: &str) -> Previe
     }
 }
 
-/// Formats a single [`PreviewEntry`] using the precomputed `layout` widths.
-#[must_use]
-fn format_preview_entry(entry: &PreviewEntry, layout: PreviewLayout) -> String {
-    let name_chars = entry.display_name.chars().count();
-    let pad = layout.name_width.saturating_sub(name_chars);
-    let left_capacity = BULLET_PREFIX
+/// Appends sanitized `text` into `buffer` and returns its visible character count.
+fn push_sanitized(buffer: &mut String, text: &str) -> usize {
+    if !string::contains_control_or_bidi(text) {
+        buffer.push_str(text);
+        return text.chars().count();
+    }
+    let mut char_len = 0usize;
+    for character in text.chars() {
+        buffer.push(string::sanitize_char(character));
+        char_len += 1;
+    }
+    char_len
+}
+
+/// Formats a single [`PreviewEntry`] into reusable `buffer`, clamps to [`MAX_LOG_MESSAGE_BYTES`], and writes the line to `stdout`.
+fn write_preview_entry<W: Write>(
+    buffer: &mut String,
+    entry: &PreviewEntry,
+    layout: PreviewLayout,
+    stdout: &mut W,
+) {
+    buffer.clear();
+    buffer.push_str(BULLET_PREFIX);
+    let name_chars = push_sanitized(buffer, &entry.display_name);
+    let name_pad = layout.name_width.saturating_sub(name_chars);
+    buffer.extend(iter::repeat_n(' ', name_pad));
+    buffer.push_str(" (");
+    let created_chars = push_sanitized(buffer, &entry.created);
+    buffer.push(')');
+    let left_chars = BULLET_PREFIX
         .len()
-        .saturating_add(entry.display_name.len())
-        .saturating_add(pad)
+        .saturating_add(name_chars.max(layout.name_width))
         .saturating_add(CREATED_WRAPPER_CHARS)
-        .saturating_add(entry.created.len())
-        .min(MAX_FORMATTED_LINE_BYTES);
-    let mut left_side = String::with_capacity(left_capacity);
-    left_side.push_str(BULLET_PREFIX);
-    left_side.push_str(&entry.display_name);
-    left_side.extend(iter::repeat_n(' ', pad));
-    left_side.push_str(" (");
-    left_side.push_str(&entry.created);
-    left_side.push(')');
-    format::format_line(&left_side, &entry.size, layout.target_column)
+        .saturating_add(created_chars);
+    let clamped_target = layout.target_column.min(MAX_FORMATTED_LINE_BYTES);
+    let size_pad = clamped_target.saturating_sub(left_chars).max(1);
+    buffer.extend(iter::repeat_n(' ', size_pad));
+    let _ = push_sanitized(buffer, &entry.size);
+    let clamped_len = string::clamp_utf8_prefix(buffer, MAX_LOG_MESSAGE_BYTES).len();
+    buffer.truncate(clamped_len);
+    buffer.push('\n');
+    let _ = stdout.write_all(buffer.as_bytes());
 }

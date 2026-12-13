@@ -195,11 +195,17 @@ pub(crate) fn validate_optional_registry(value: &str, line: usize) -> Result<(),
 pub(crate) fn validate_resolved_image(container: &Container, pod: &Pod) -> Result<(), RecipeError> {
     let resolved = super::resolve_image_reference(container, pod);
     if !is_valid_image_value(&resolved) {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidImage,
-            container.line,
-            &resolved,
-        ));
+        let line = if container.image_line > 0 {
+            container.image_line
+        } else {
+            container.line
+        };
+        let mut error =
+            RecipeError::at_line_or_none(RecipeErrorKind::InvalidImage, line, &resolved);
+        if container.image_line > 0 {
+            error = error.with_arg_index(1);
+        }
+        return Err(error);
     }
     Ok(())
 }

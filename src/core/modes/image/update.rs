@@ -34,7 +34,7 @@ use crate::io::exec::podman;
 pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut pull_image = podman::pull_image;
+    let mut pull_image = podman::pull_image_with_id;
     update_runner::execute_update_with(
         context,
         SummaryKind::ImagePull,
@@ -55,7 +55,7 @@ mod tests {
     use crate::core::update::SummaryKind;
     use crate::error::{CliErrorKind, ConfigErrorKind, PodError};
     use crate::io::exec::command::ExecOutcome;
-    use crate::io::exec::podman::PullOutcome;
+    use crate::io::exec::podman::{PullOutcome, PullResult};
     use super::handle;
 
     #[test]
@@ -87,7 +87,7 @@ mod tests {
                              _simulate: bool,
                              stdout: &mut Vec<u8>,
                              _stderr: &mut Vec<u8>|
-         -> Result<PullOutcome, PodError> {
+         -> Result<PullResult, PodError> {
             let outcome = if image_ref.contains("example-app") {
                 PullOutcome::Updated
             } else {
@@ -99,7 +99,7 @@ mod tests {
                 "Up to date."
             };
             log::write_print(stdout, &format!("{prefix}{suffix}"));
-            Ok(outcome)
+            Ok(PullResult::from_outcome(outcome))
         };
 
         let mut pod_out = Vec::new();

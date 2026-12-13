@@ -8,7 +8,7 @@ mod writer;
 
 use std::collections::BTreeMap;
 
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 pub use self::summary::{MAX_SUMMARY_ENTRIES, UpdateSummary};
 pub use self::writer::IndentedWriter;
 
@@ -105,12 +105,21 @@ impl PullCache {
         queried
     }
 
-    /// Records a live [`PullOutcome`] for `image_reference`, skipping [`PullOutcome::Simulated`].
-    pub(crate) fn record_outcome(&mut self, image_reference: &str, outcome: PullOutcome) {
-        if outcome == PullOutcome::Simulated || self.outcomes.len() >= MAX_PULL_CACHE_ENTRIES {
+    /// Records a live [`PullResult`] (and its post-pull local image ID, when available) for `image_reference`, skipping [`PullOutcome::Simulated`].
+    pub(crate) fn record_pull(&mut self, image_reference: &str, result: &PullResult) {
+        if result.outcome == PullOutcome::Simulated {
             return;
         }
-        self.outcomes.insert(image_reference.to_owned(), outcome);
+        if self.outcomes.len() < MAX_PULL_CACHE_ENTRIES {
+            self.outcomes
+                .insert(image_reference.to_owned(), result.outcome);
+        }
+        if let Some(image_id) = &result.image_id
+            && self.image_ids.len() < MAX_PULL_CACHE_ENTRIES
+        {
+            self.image_ids
+                .insert(image_reference.to_owned(), Some(image_id.clone()));
+        }
     }
 }
 

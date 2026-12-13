@@ -188,6 +188,7 @@ impl PartialEq for Pod {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PodCommand {
     pub container: String,
+    pub container_line: usize,
     pub description: String,
     pub execute: String,
     pub line: usize,

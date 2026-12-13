@@ -14,7 +14,7 @@ use crate::core::update::{
 };
 use crate::error::{PodError, RecipeError, RecipeErrorKind};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::{self, PullOutcome};
+use crate::io::exec::podman::{self, PullOutcome, PullResult};
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::string;
 use super::lifecycle;
@@ -46,7 +46,7 @@ pub fn pull_with<W: Write, E: Write>(
         recipe,
         simulate,
         &mut cache,
-        &mut podman::pull_image,
+        &mut podman::pull_image_with_id,
         stdout,
         stderr,
     )
@@ -75,7 +75,7 @@ pub fn update_with<W: Write, E: Write>(
     stderr: &mut E,
 ) -> Result<PodUpdateResult, PodError> {
     let mut cache = PullCache::new();
-    let mut pull_image = podman::pull_image;
+    let mut pull_image = podman::pull_image_with_id;
     let mut query_container_image = |name: &str| {
         if simulate {
             None
@@ -111,7 +111,7 @@ pub(crate) fn pull_with_cache<W, E, P>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     validate_recipe_pull(recipe)?;
     let containers =
@@ -136,7 +136,7 @@ pub(crate) fn update_with_cache<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {
@@ -273,7 +273,7 @@ fn pull_containers_with_cache<W, E, P>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     log::write_print(
         stdout,

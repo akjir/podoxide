@@ -14,7 +14,7 @@ use crate::core::update::{
 };
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::{self, PullOutcome};
+use crate::io::exec::podman::{self, PullOutcome, PullResult};
 use super::{Container, lifecycle, validation};
 
 /// Pulls the latest image for `container` in Podman (`podman pull`) and returns its [`ContainerPullRecord`].
@@ -46,7 +46,7 @@ pub fn pull_with<W: Write, E: Write>(
     stderr: &mut E,
 ) -> Result<ContainerPullRecord, PodError> {
     let mut cache = PullCache::new();
-    let mut pull_image = podman::pull_image;
+    let mut pull_image = podman::pull_image_with_id;
     let mut runner = PullRunner {
         cache: &mut cache,
         pull_image: &mut pull_image,
@@ -118,7 +118,7 @@ pub fn update_with<W: Write, E: Write>(
             podman::query_image_id(reference)
         }
     };
-    let mut pull_image = podman::pull_image;
+    let mut pull_image = podman::pull_image_with_id;
     let mut runners = UpdateRunners {
         cache: &mut cache,
         pull_image: &mut pull_image,
@@ -170,7 +170,7 @@ pub(crate) fn pull_with_cache<W, E, P>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     validation::validate_container_name(container)?;
     container.validate()?;
@@ -184,8 +184,8 @@ where
         cached_outcome
     } else {
         let fresh = (runner.pull_image)(&image_reference, &prefix, simulate, stdout, stderr)?;
-        runner.cache.record_outcome(&image_reference, fresh);
-        fresh
+        runner.cache.record_pull(&image_reference, &fresh);
+        fresh.outcome
     };
     Ok(ContainerPullRecord {
         container_name: container.name.clone(),
@@ -206,7 +206,7 @@ pub(crate) fn update_with_cache<W, E, P, C, I>(
 where
     W: Write,
     E: Write,
-    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {

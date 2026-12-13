@@ -137,8 +137,16 @@ pub fn write_warning<W: Write>(writer: &mut W, message: &str) {
 
 /// Clamps `text` to `max_bytes` on a UTF-8 boundary and appends sanitized characters into `buffer`.
 fn append_sanitized(buffer: &mut String, text: &str, max_bytes: usize) {
-    let clamped = string::clamp_utf8_prefix(text, max_bytes);
-    for character in clamped.chars() {
+    append_sanitized_slice(buffer, string::clamp_utf8_prefix(text, max_bytes));
+}
+
+/// Appends `text` into `buffer`, copying directly when clean or sanitizing control/BiDi characters otherwise.
+fn append_sanitized_slice(buffer: &mut String, text: &str) {
+    if !string::contains_control_or_bidi(text) {
+        buffer.push_str(text);
+        return;
+    }
+    for character in text.chars() {
         buffer.push(string::sanitize_char(character));
     }
 }
@@ -148,7 +156,7 @@ fn write_line<W: Write>(writer: &mut W, prefix: &str, message: &str) {
     let clamped = string::clamp_utf8_prefix(message, MAX_LOG_MESSAGE_BYTES);
     let mut line = String::with_capacity(prefix.len() + clamped.len() + 1);
     line.push_str(prefix);
-    append_sanitized(&mut line, clamped, MAX_LOG_MESSAGE_BYTES);
+    append_sanitized_slice(&mut line, clamped);
     line.push('\n');
     let _ = writer.write_all(line.as_bytes());
 }

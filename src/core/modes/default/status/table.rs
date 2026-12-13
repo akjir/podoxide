@@ -124,32 +124,11 @@ impl<'a> StatusRow<'a> {
 }
 
 /// Formats a slice of table `cells` padded to `widths`, separated by [`COLUMN_SEPARATOR`], with trailing ASCII spaces trimmed.
+#[cfg(test)]
 #[must_use]
 pub(super) fn format_table_row(cells: &[&str], widths: &[usize]) -> String {
-    let pair_count = cells.len().min(widths.len());
-    let separator_bytes = pair_count
-        .saturating_sub(1)
-        .saturating_mul(COLUMN_SEPARATOR.len());
-    let total_width = widths[..pair_count]
-        .iter()
-        .copied()
-        .fold(0usize, usize::saturating_add);
-    let capacity = total_width
-        .saturating_add(separator_bytes)
-        .min(MAX_LOG_MESSAGE_BYTES);
-    let mut line = String::with_capacity(capacity);
-    let last_index = pair_count.saturating_sub(1);
-    for (i, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
-        if i > 0 {
-            line.push_str(COLUMN_SEPARATOR);
-        }
-        if i == last_index {
-            push_sanitized_cell(&mut line, cell);
-        } else {
-            push_padded_cell(&mut line, cell, width);
-        }
-    }
-    line.truncate(line.trim_end_matches(' ').len());
+    let mut line = String::with_capacity(estimate_row_capacity(widths));
+    format_table_row_into(&mut line, cells, widths);
     line
 }
 
@@ -210,24 +189,27 @@ pub(super) fn write_invalid_recipes_hint<W: Write>(invalid_recipes: &[String], s
     log::write_print(stdout, &format::format_recipe_error_hint(&refs));
 }
 
-/// Formats and writes the aligned status header and container rows to `stdout`.
+/// Formats and writes the aligned status header and container rows to `stdout` using a single reusable scratch buffer.
 pub(super) fn write_status_table<W: Write>(rows: &[StatusRow<'_>], is_full: bool, stdout: &mut W) {
     let widths = compute_column_widths(rows, is_full);
     if is_full {
-        let header_line = format_table_row(&FULL_COLUMN_HEADERS, &widths);
-        log::write_print(stdout, &header_line);
+        let mut row_buffer = String::with_capacity(estimate_row_capacity(&widths) + 1);
+        write_table_row(&mut row_buffer, &FULL_COLUMN_HEADERS, &widths, stdout);
         for row in rows {
-            let row_line = format_table_row(&row.full_cells(), &widths);
-            log::write_print(stdout, &row_line);
+            write_table_row(&mut row_buffer, &row.full_cells(), &widths, stdout);
         }
         return;
     }
     let active_widths = &widths[..DEFAULT_COLUMN_COUNT];
-    let header_line = format_table_row(&DEFAULT_COLUMN_HEADERS, active_widths);
-    log::write_print(stdout, &header_line);
+    let mut row_buffer = String::with_capacity(estimate_row_capacity(active_widths) + 1);
+    write_table_row(
+        &mut row_buffer,
+        &DEFAULT_COLUMN_HEADERS,
+        active_widths,
+        stdout,
+    );
     for row in rows {
-        let row_line = format_table_row(&row.default_cells(), active_widths);
-        log::write_print(stdout, &row_line);
+        write_table_row(&mut row_buffer, &row.default_cells(), active_widths, stdout);
     }
 }
 
@@ -312,6 +294,38 @@ fn decode_json_unicode(chars: &mut Chars<'_>) -> Option<char> {
     char::from_u32(scalar)
 }
 
+/// Estimates bounded row buffer capacity in bytes from active column `widths`.
+#[must_use]
+fn estimate_row_capacity(widths: &[usize]) -> usize {
+    let separator_bytes = widths
+        .len()
+        .saturating_sub(1)
+        .saturating_mul(COLUMN_SEPARATOR.len());
+    widths
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(separator_bytes)
+        .min(MAX_LOG_MESSAGE_BYTES)
+}
+
+/// Appends `cells` padded to `widths`, separated by [`COLUMN_SEPARATOR`], into `buffer` and trims trailing ASCII spaces.
+fn format_table_row_into(buffer: &mut String, cells: &[&str], widths: &[usize]) {
+    let pair_count = cells.len().min(widths.len());
+    let last_index = pair_count.saturating_sub(1);
+    for (i, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            buffer.push_str(COLUMN_SEPARATOR);
+        }
+        if i == last_index {
+            push_sanitized_cell(buffer, cell);
+        } else {
+            push_padded_cell(buffer, cell, width);
+        }
+    }
+    buffer.truncate(buffer.trim_end_matches(' ').len());
+}
+
 /// Appends sanitized `value` right-padded with ASCII spaces to `width` visible characters into `buffer`.
 fn push_padded_cell(buffer: &mut String, value: &str, width: usize) {
     let char_len = push_sanitized_cell(buffer, value);
@@ -346,4 +360,19 @@ fn read_hex_u16(chars: &mut Chars<'_>) -> Option<u16> {
         value = (value << 4) | u16::try_from(digit).ok()?;
     }
     Some(value)
+}
+
+/// Formats `cells` into reusable `buffer`, clamps to [`MAX_LOG_MESSAGE_BYTES`], and writes the line to `stdout`.
+fn write_table_row<W: Write>(
+    buffer: &mut String,
+    cells: &[&str],
+    widths: &[usize],
+    stdout: &mut W,
+) {
+    buffer.clear();
+    format_table_row_into(buffer, cells, widths);
+    let clamped_len = string::clamp_utf8_prefix(buffer, MAX_LOG_MESSAGE_BYTES).len();
+    buffer.truncate(clamped_len);
+    buffer.push('\n');
+    let _ = stdout.write_all(buffer.as_bytes());
 }

@@ -11,7 +11,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::error::{PodError, PslErrorKind};
+use crate::error::PodError;
 use crate::io::psl::MAX_FILE_BYTES;
 use crate::utilities::path;
 use super::{
@@ -252,21 +252,41 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
 
     let oversized_path = temp_dir.join("oversized.conf");
     write_file(&oversized_path, &"a".repeat(MAX_FILE_BYTES + 1)).unwrap();
-    assert!(matches!(
-        read_file(&oversized_path),
-        Err(PodError::Psl(ref error)) if error.kind == PslErrorKind::LimitExceeded
-    ));
+    let oversized_err = read_file(&oversized_path).unwrap_err();
+    assert!(
+        matches!(
+            oversized_err,
+            PodError::Io(ref error) if error.kind() == io::ErrorKind::FileTooLarge
+        ),
+        "oversized read_file must return FileTooLarge I/O error, got: {oversized_err:?}"
+    );
+    assert!(
+        oversized_err
+            .to_string()
+            .contains(oversized_path.to_str().unwrap()),
+        "oversized read_file error must include file path, got: {oversized_err}"
+    );
+    assert!(oversized_err.source().unwrap().source().is_some());
 
     let mut straddling_utf8 = vec![b'a'; MAX_FILE_BYTES];
     straddling_utf8.extend_from_slice("ä".as_bytes());
-    assert!(matches!(
-        read_bounded_utf8(
-            Path::new("straddling.pod"),
-            Cursor::new(straddling_utf8),
-            INITIAL_FILE_CAPACITY
+    let straddling_err = read_bounded_utf8(
+        Path::new("straddling.pod"),
+        Cursor::new(straddling_utf8),
+        INITIAL_FILE_CAPACITY,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            straddling_err,
+            PodError::Io(ref error) if error.kind() == io::ErrorKind::FileTooLarge
         ),
-        Err(PodError::Psl(ref error)) if error.kind == PslErrorKind::LimitExceeded
-    ));
+        "oversized read_bounded_utf8 must return FileTooLarge I/O error, got: {straddling_err:?}"
+    );
+    assert!(
+        straddling_err.to_string().contains("straddling.pod"),
+        "oversized read_bounded_utf8 error must include file path, got: {straddling_err}"
+    );
     let bounded_invalid_err = read_bounded_utf8(
         Path::new("invalid.pod"),
         Cursor::new(vec![0xFF, 0xFE]),

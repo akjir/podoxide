@@ -12,7 +12,7 @@ use crate::error::{
     CliError, CliErrorKind, ConfigError, ConfigErrorKind, PodError, RecipeError, RecipeErrorKind,
 };
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::{self, ExecContainer, SHELL_FALLBACK_COMMAND};
+use crate::io::exec::podman::{self, ContainerState, ExecContainer, SHELL_FALLBACK_COMMAND};
 use crate::utilities::string;
 
 /// Output prefix printed before simulating or executing the interactive shell command.
@@ -50,33 +50,25 @@ const DEFAULT_CONTAINER_INDEX: &str = "1";
 pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    execute_with(
-        context,
-        podman::container_running,
-        podman::container_exists,
-        &mut stdout,
-        &mut stderr,
-    )
+    execute_with(context, podman::container_state, &mut stdout, &mut stderr)
 }
 
-/// Resolves the target container from `context`, checks runtime status via `is_running` and `container_exists`, and runs `podman exec -it`.
+/// Resolves the target container from `context`, checks runtime status via `query_state`, and runs `podman exec -it`.
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] if the CLI target is missing or invalid, recipe loading or container
 /// resolution fails, the container is not running or does not exist, or `podman exec` fails.
-fn execute_with<W, E, R, X>(
+fn execute_with<W, E, S>(
     context: &Context,
-    is_running: R,
-    container_exists: X,
+    query_state: S,
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<ExecOutcome, PodError>
 where
     W: Write,
     E: Write,
-    R: FnOnce(&str) -> bool,
-    X: FnOnce(&str) -> bool,
+    S: FnOnce(&str) -> ContainerState,
 {
     let target = extract_target_parameter(context)?;
     let (recipe_name, container_spec) = targets::split_recipe_container_spec(target)?;
@@ -88,8 +80,7 @@ where
         target,
         is_registered_recipe,
         context.config.simulate,
-        is_running,
-        container_exists,
+        query_state,
     )?;
     podman::exec_container(
         &ExecContainer {
@@ -208,37 +199,36 @@ fn resolve_unmanaged_container(
 /// is `true` and the container is not running, [`CliErrorKind::ContainerNotRunning`] when an
 /// unmanaged container exists in Podman but is stopped, or [`CliErrorKind::TargetNotFound`] when
 /// an unmanaged container does not exist.
-fn verify_running_container<R, X>(
+fn verify_running_container<S>(
     container_name: &str,
     target: &str,
     is_registered_recipe: bool,
     simulate: bool,
-    is_running: R,
-    container_exists: X,
+    query_state: S,
 ) -> Result<(), PodError>
 where
-    R: FnOnce(&str) -> bool,
-    X: FnOnce(&str) -> bool,
+    S: FnOnce(&str) -> ContainerState,
 {
-    if simulate || is_running(container_name) {
+    if simulate {
         return Ok(());
     }
-    if is_registered_recipe {
-        return Err(PodError::from(RecipeError::without_line(
-            RecipeErrorKind::ContainerNotRunning,
-            container_name,
-        )));
-    }
-    if container_exists(container_name) {
-        return Err(PodError::from(CliError::with_argument(
+    match query_state(container_name) {
+        ContainerState::Running => Ok(()),
+        ContainerState::NotFound | ContainerState::NotRunning if is_registered_recipe => {
+            Err(PodError::from(RecipeError::without_line(
+                RecipeErrorKind::ContainerNotRunning,
+                container_name,
+            )))
+        }
+        ContainerState::NotRunning => Err(PodError::from(CliError::with_argument(
             CliErrorKind::ContainerNotRunning,
             target,
-        )));
+        ))),
+        ContainerState::NotFound => Err(PodError::from(CliError::with_argument(
+            CliErrorKind::TargetNotFound,
+            target,
+        ))),
     }
-    Err(PodError::from(CliError::with_argument(
-        CliErrorKind::TargetNotFound,
-        target,
-    )))
 }
 
 #[cfg(test)]

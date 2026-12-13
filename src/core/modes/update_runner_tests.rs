@@ -13,7 +13,7 @@ use crate::core::log;
 use crate::core::update::{PullCache, SummaryKind, UpdateRunners};
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 use crate::io::system::fs::{self, TestTempDir};
 use super::{execute_update_with, execute_update_with_inspectors};
 
@@ -89,7 +89,7 @@ fn mock_mixed_pull<W: Write, E: Write>(
     _simulate: bool,
     stdout: &mut W,
     stderr: &mut E,
-) -> Result<PullOutcome, PodError> {
+) -> Result<PullResult, PodError> {
     let outcome = match image_reference {
         "docker.io/example/example-app:latest" => PullOutcome::Updated,
         "docker.io/library/nginx:stable-alpine" => PullOutcome::Failed,
@@ -105,7 +105,7 @@ fn mock_mixed_pull<W: Write, E: Write>(
     if outcome == PullOutcome::Failed {
         log::write_warning(stderr, "Command exited with code '1'.");
     }
-    Ok(outcome)
+    Ok(PullResult::from_outcome(outcome))
 }
 
 #[test]
@@ -144,10 +144,10 @@ fn execute_update_with_handles_numeric_container_names() {
                            _: bool,
                            stdout: &mut Vec<u8>,
                            _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         pulled_images.push(image_ref.to_owned());
         log::write_print(stdout, &format!("{prefix}Simulated."));
-        Ok(PullOutcome::Simulated)
+        Ok(PullResult::from_outcome(PullOutcome::Simulated))
     };
 
     let mut stdout = Vec::new();
@@ -377,10 +377,10 @@ container *db {
                              _: bool,
                              stdout: &mut Vec<u8>,
                              _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         pull_calls += 1;
         log::write_print(stdout, &format!("{prefix}Updated."));
-        Ok(PullOutcome::Updated)
+        Ok(PullResult::from_outcome(PullOutcome::Updated))
     };
 
     let mut stdout = Vec::new();
@@ -405,10 +405,13 @@ container *db {
                                _: bool,
                                out: &mut Vec<u8>,
                                _: &mut Vec<u8>|
-     -> Result<PullOutcome, PodError> {
+     -> Result<PullResult, PodError> {
         stale_pull_calls += 1;
         log::write_print(out, &format!("{prefix}Up to date."));
-        Ok(PullOutcome::UpToDate)
+        Ok(PullResult::new(
+            PullOutcome::UpToDate,
+            Some(String::from("sha256:new")),
+        ))
     };
     let mut query_container = |container_name: &str| {
         if container_name == "two-db" {
@@ -417,7 +420,7 @@ container *db {
             Some(String::from("sha256:new"))
         }
     };
-    let mut query_image = |_: &str| Some(String::from("sha256:new"));
+    let mut query_image = |_: &str| panic!("post-pull image ID must be served from PullCache");
     let mut cache = PullCache::new();
     let mut runners = UpdateRunners {
         cache: &mut cache,

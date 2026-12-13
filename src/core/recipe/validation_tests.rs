@@ -475,4 +475,75 @@ container *2 {
             "expected InvalidPublish for {inverted_publish:?}, got {error:?}"
         );
     }
+
+    let bad_cmd_path = temp_dir.join("bad_cmd.pod");
+    system_fs::write_file(
+        &bad_cmd_path,
+        "\
+pod demo {
+    name \"Demo\"
+    registry docker.io
+    command migrate {
+        description \"Run migrations\"
+        container *missing
+        execute \"echo hi\"
+    }
+}
+container *app {
+    image alpine:latest
+}
+",
+    )
+    .unwrap();
+    let bad_cmd_err = Recipe::inspect(&config_temp, "bad_cmd").unwrap_err();
+    match bad_cmd_err {
+        PodError::Recipe(recipe_error) => {
+            assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
+            assert_eq!(
+                recipe_error.line,
+                Some(6),
+                "command target error must point to the 'container' directive line"
+            );
+            let diag = recipe_error.diagnostic.as_ref().unwrap();
+            assert_eq!(diag.line_number, 6);
+            assert_eq!(diag.col_number, 19);
+            assert_eq!(diag.annotation_carets, "                  ^^^^^^^^");
+        }
+        other => panic!("expected ContainerNotFound at line 6, got {other:?}"),
+    }
+
+    let bad_img_path = temp_dir.join("bad_img.pod");
+    system_fs::write_file(
+        &bad_img_path,
+        "\
+pod demo {
+    name \"Demo\"
+    registry docker.io
+}
+container *app {
+    restart always
+    image localhost:5000/org/app:1.0
+}
+",
+    )
+    .unwrap();
+    let bad_img_err = Recipe::inspect(&config_temp, "bad_img").unwrap_err();
+    match bad_img_err {
+        PodError::Recipe(recipe_error) => {
+            assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidImage);
+            assert_eq!(
+                recipe_error.line,
+                Some(7),
+                "combined registry/image error must point to the 'image' directive line"
+            );
+            let diag = recipe_error.diagnostic.as_ref().unwrap();
+            assert_eq!(diag.line_number, 7);
+            assert_eq!(diag.col_number, 11);
+            assert_eq!(
+                diag.annotation_carets,
+                "          ^^^^^^^^^^^^^^^^^^^^^^^^^^"
+            );
+        }
+        other => panic!("expected InvalidImage at line 7, got {other:?}"),
+    }
 }

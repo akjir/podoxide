@@ -9,7 +9,7 @@ use crate::core::log;
 use crate::core::recipe::Recipe;
 use crate::core::update::{PodUpdateResult, PullCache, UpdateAction, UpdateRunners};
 use crate::error::PodError;
-use crate::io::exec::podman::PullOutcome;
+use crate::io::exec::podman::{PullOutcome, PullResult};
 use super::update_with_cache;
 
 pub(super) fn run_update_no_inspect<P>(
@@ -19,7 +19,7 @@ pub(super) fn run_update_no_inspect<P>(
     stderr: &mut Vec<u8>,
 ) -> Result<PodUpdateResult, PodError>
 where
-    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullOutcome, PodError>,
+    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullResult, PodError>,
 {
     let mut cache = PullCache::new();
     let mut no_container = |_: &str| None;
@@ -59,7 +59,7 @@ container *b {
     let mut counting_pull = |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
         pull_calls += 1;
         log::write_print(out, &format!("{prefix}Updated."));
-        Ok(PullOutcome::Updated)
+        Ok(PullResult::from_outcome(PullOutcome::Updated))
     };
     let mut update_out = Vec::new();
     let mut stderr = Vec::new();
@@ -78,7 +78,7 @@ container *b {
         |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
             stale_pull_calls += 1;
             log::write_print(out, &format!("{prefix}Up to date."));
-            Ok(PullOutcome::UpToDate)
+            Ok(PullResult::from_outcome(PullOutcome::UpToDate))
         };
     let mut image_id_calls = 0_usize;
     let mut query_container = |name: &str| {
@@ -131,10 +131,14 @@ container *b {
     let mut current_out = Vec::new();
     let mut current_pull = |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
         log::write_print(out, &format!("{prefix}Up to date."));
-        Ok(PullOutcome::UpToDate)
+        Ok(PullResult::new(
+            PullOutcome::UpToDate,
+            Some(String::from("sha256:new")),
+        ))
     };
     let mut query_all_current = |_: &str| Some(String::from("sha256:new"));
-    let mut query_same = |_: &str| Some(String::from("sha256:new"));
+    let mut query_same =
+        |_: &str| panic!("seeded post-pull image ID must skip redundant query_image");
     let mut current_runners = UpdateRunners {
         cache: &mut current_cache,
         pull_image: &mut current_pull,
@@ -165,10 +169,10 @@ container *b {
             fail_calls += 1;
             if fail_calls == 1 {
                 log::write_print(out, &format!("{prefix}Up to date."));
-                Ok(PullOutcome::UpToDate)
+                Ok(PullResult::from_outcome(PullOutcome::UpToDate))
             } else {
                 log::write_print(out, &format!("{prefix}Failed."));
-                Ok(PullOutcome::Failed)
+                Ok(PullResult::from_outcome(PullOutcome::Failed))
             }
         };
     let mut container_inspect_called = false;

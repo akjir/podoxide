@@ -324,6 +324,19 @@ fn span_from_byte_offset(
     )
 }
 
+/// Splits an assigned-quote token (`<prefix>="<value>"` or `<prefix>='<value>'`) into `("<prefix>=", "<quoted>")` at the `=` immediately preceding the opening quote.
+#[must_use]
+fn split_assigned_quote(raw_token: &str) -> Option<(&str, &str)> {
+    let bytes = raw_token.as_bytes();
+    let quote_index = bytes
+        .iter()
+        .position(|&byte| matches!(byte, b'"' | b'\''))?;
+    if quote_index > 1 && bytes[quote_index - 1] == b'=' {
+        return Some(raw_token.split_at(quote_index));
+    }
+    None
+}
+
 /// Evaluates whether `code_slice[start..end]` matches `target` directly, unquoted, or as an assigned `key="val"` token.
 #[must_use]
 fn token_matches_target(code_slice: &str, start: usize, end: usize, target: &str) -> bool {
@@ -336,12 +349,10 @@ fn token_matches_target(code_slice: &str, start: usize, end: usize, target: &str
     if quoted_value_matches(raw_token, target) {
         return true;
     }
-    if let Some((raw_key, raw_value)) = raw_token.split_once('=')
-        && let Some((target_key, target_value)) = target.split_once('=')
-        && !raw_key.is_empty()
-        && raw_key == target_key
+    if let Some((raw_prefix, raw_quoted)) = split_assigned_quote(raw_token)
+        && let Some(target_value) = target.strip_prefix(raw_prefix)
     {
-        return quoted_value_matches(raw_value, target_value);
+        return quoted_value_matches(raw_quoted, target_value);
     }
     false
 }

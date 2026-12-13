@@ -127,12 +127,14 @@ fn live_connect_handles_running_stopped_and_missing_unmanaged_uppercase_containe
         "expected piped podman exec for MyApp_01, got:\n{call_log}"
     );
 
+    fs::write(&log_file, "").unwrap();
     let stopped = workspace.run_pods_with_env(
         &["connect", "MyApp_01"],
         b"",
         &[
             ("MOCK_PODMAN_CONTAINER_EXISTS_EXIT", "0"),
             ("MOCK_PODMAN_CONTAINER_STATUS", "exited"),
+            ("MOCK_PODMAN_LOG", &log_path),
         ],
     );
     assert!(!stopped.success);
@@ -141,13 +143,20 @@ fn live_connect_handles_running_stopped_and_missing_unmanaged_uppercase_containe
         "expected ContainerNotRunning for stopped container, got: {:?}",
         stopped.stderr
     );
+    let stopped_log = read_podman_log(&log_file);
+    assert!(
+        !stopped_log.contains("container exists"),
+        "stopped container check must use a single container inspect:\n{stopped_log}"
+    );
 
+    fs::write(&log_file, "").unwrap();
     let missing = workspace.run_pods_with_env(
         &["connect", "MyApp_01"],
         b"",
         &[
             ("MOCK_PODMAN_CONTAINER_EXISTS_EXIT", "1"),
             ("MOCK_PODMAN_CONTAINER_STATUS", "exited"),
+            ("MOCK_PODMAN_LOG", &log_path),
         ],
     );
     assert!(!missing.success);
@@ -155,6 +164,11 @@ fn live_connect_handles_running_stopped_and_missing_unmanaged_uppercase_containe
         missing.stderr.contains("target does not exist: 'MyApp_01'"),
         "expected TargetNotFound for missing container, got: {:?}",
         missing.stderr
+    );
+    let missing_log = read_podman_log(&log_file);
+    assert!(
+        !missing_log.contains("container exists"),
+        "missing container check must use a single container inspect:\n{missing_log}"
     );
 }
 
@@ -388,6 +402,14 @@ fn live_update_reloads_stale_container_and_respects_pod_exists() {
         stale_existing_pod.stdout
     );
     let existing_pod_log = read_podman_log(&log_file);
+    let image_inspect_count = existing_pod_log
+        .lines()
+        .filter(|line| line.starts_with("image inspect "))
+        .count();
+    assert_eq!(
+        image_inspect_count, 2,
+        "stale detection must reuse post-pull image ID without a 3rd image inspect:\n{existing_pod_log}"
+    );
     assert!(existing_pod_log.contains("pod exists example-stack"));
     assert!(
         !existing_pod_log.contains("pod create"),

@@ -77,7 +77,7 @@ pub(super) fn is_valid_command_entry(key: &str, command: &PodCommand) -> bool {
     string::is_valid_identifier(key)
         && key == command.name
         && string::is_valid_text(&command.container)
-        && tokenizer::validate_execute_tokens(&command.execute, key, 0).is_ok()
+        && tokenizer::validate_execute_syntax(&command.execute, key, 0).is_ok()
         && (command.description.is_empty() || string::is_valid_text(&command.description))
         && command.user.as_deref().is_none_or(string::is_valid_token)
 }

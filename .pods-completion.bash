@@ -590,6 +590,31 @@ _pods_comp_collect_lifecycle_targets() {
     done
 }
 
+_pods_comp_flags_compatible() {
+    local active_mode="$1"
+    local active_action="$2"
+    (( has_force && has_preview )) && return 1
+    (( has_config )) && [[ "$active_mode" == "init" ]] && return 1
+    if (( has_full )) && [[ -n "$active_mode" ]]; then
+        [[ "$active_mode" == "default" && "$active_action" == "status" ]] || return 1
+    fi
+    if (( has_force || has_preview )) && [[ -n "$active_mode" ]]; then
+        [[ "$active_mode" == "image" && ( -z "$active_action" || "$active_action" == "prune" ) ]] || return 1
+    fi
+    if (( has_log_opt )) && [[ -n "$active_mode" ]]; then
+        [[ "$active_mode" == "logs" && ( -z "$active_action" || "$active_action" == "follow" || "$active_action" == "show" ) ]] || return 1
+    fi
+    if (( has_all )) && [[ -n "$active_mode" ]]; then
+        case "$active_mode" in
+            default) [[ "$active_action" == "status" && ${#targets[@]} -eq 0 ]] || return 1 ;;
+            image)   [[ -z "$active_action" || "$active_action" == "prune" ]] || return 1 ;;
+            recipe)  [[ -z "$active_action" || "$active_action" == "list" ]] || return 1 ;;
+            *)       return 1 ;;
+        esac
+    fi
+    return 0
+}
+
 _pods_completions() {
     local _pods_restore_nocasematch=0
     if shopt -q nocasematch; then
@@ -612,41 +637,6 @@ _pods_completions_impl() {
     prev2=""
     (( COMP_CWORD >= 1 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
     (( COMP_CWORD >= 2 )) && prev2="${COMP_WORDS[COMP_CWORD-2]}"
-
-    # Complete arguments for value-taking flags (split '=', 3-word '=', space-separated, and glued)
-    if [[ "$prev" == "=" ]]; then
-        case "$prev2" in
-            --config)
-                _pods_comp_complete_config_files "$cur" ""
-                return 0
-                ;;
-            --since|--tail|--until)
-                return 0
-                ;;
-        esac
-    fi
-    case "$prev" in
-        --config)
-            if [[ "$cur" == "=" ]]; then
-                _pods_comp_complete_config_files "" ""
-            else
-                _pods_comp_complete_config_files "$cur" ""
-            fi
-            return 0
-            ;;
-        --since|--tail|--until)
-            return 0
-            ;;
-    esac
-    if [[ "$cur" == --config=* ]]; then
-        _pods_comp_complete_config_files "${cur#--config=}" "--config="
-        return 0
-    fi
-    case "$cur" in
-        --since=*|--tail=*|--until=*)
-            return 0
-            ;;
-    esac
 
     local -a modes=(command config connect image init logs recipe)
     local -a default_actions=(create down help reload remove restart start status stop up update version)
@@ -839,6 +829,43 @@ _pods_completions_impl() {
     done
 
     (( unknown_first || unknown_action )) && return 0
+    _pods_comp_flags_compatible "$mode" "$action" || return 0
+
+    # Complete arguments for value-taking flags (split '=', 3-word '=', space-separated, and glued)
+    if [[ "$prev" == "=" ]]; then
+        case "$prev2" in
+            --config)
+                _pods_comp_complete_config_files "$cur" ""
+                return 0
+                ;;
+            --since|--tail|--until)
+                return 0
+                ;;
+        esac
+    fi
+    case "$prev" in
+        --config)
+            if [[ "$cur" == "=" ]]; then
+                _pods_comp_complete_config_files "" ""
+            else
+                _pods_comp_complete_config_files "$cur" ""
+            fi
+            return 0
+            ;;
+        --since|--tail|--until)
+            return 0
+            ;;
+    esac
+    if [[ "$cur" == --config=* ]]; then
+        [[ "$mode" == "init" ]] && return 0
+        _pods_comp_complete_config_files "${cur#--config=}" "--config="
+        return 0
+    fi
+    case "$cur" in
+        --since=*|--tail=*|--until=*)
+            return 0
+            ;;
+    esac
 
     # Complete action-scoped flags
     if [[ "$cur" == -* ]]; then

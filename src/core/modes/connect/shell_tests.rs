@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::core::config::Config;
 use crate::core::context::Context;
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
+use crate::io::exec::podman::ContainerState;
 use crate::io::system::fs::{self, TestTempDir};
 use super::{execute_with, handle};
 
@@ -95,16 +96,26 @@ fn execute_with_rejects_invalid_parameters_and_targets() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    let missing_error =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let missing_error = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match missing_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
         other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
     }
 
     context.parameters = vec![String::from("   ")];
-    let blank_error =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let blank_error = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match blank_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::InvalidTarget),
         other => panic!("expected PodError::Cli(InvalidTarget), got {other:?}"),
@@ -114,8 +125,13 @@ fn execute_with_rejects_invalid_parameters_and_targets() {
         String::from("recipe_001_valid"),
         String::from("extra_parameter"),
     ];
-    let extra_error =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let extra_error = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match extra_error {
         PodError::Cli(cli_error) => {
             assert_eq!(cli_error.kind, CliErrorKind::TooManyArguments);
@@ -134,8 +150,13 @@ fn execute_with_rejects_invalid_parameters_and_targets() {
         "bad..name",
     ] {
         context.parameters = vec![String::from(invalid_target)];
-        let error =
-            execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+        let error = execute_with(
+            &context,
+            |_| ContainerState::Running,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap_err();
         match error {
             PodError::Cli(cli_error) => {
                 assert_eq!(cli_error.kind, CliErrorKind::InvalidTarget);
@@ -155,8 +176,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
     let mut stderr = Vec::new();
 
     context.parameters = vec![String::from("recipe_006_commands")];
-    let multi_error =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let multi_error = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match multi_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::MultipleContainers);
@@ -165,8 +191,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
     }
 
     context.parameters = vec![String::from("recipe_006_commands/nonexistent")];
-    let not_found_container =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let not_found_container = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match not_found_container {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
@@ -176,8 +207,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
 
     // Unregistered `<recipe>/<container>` target fails with ConfigErrorKind::RecipeNotFound.
     context.parameters = vec![String::from("nonexistent_recipe/1")];
-    let unregistered_recipe =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let unregistered_recipe = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match unregistered_recipe {
         PodError::Config(config_error) => {
             assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -187,8 +223,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
 
     // Registered recipe missing its `.pod` file fails with RecipeErrorKind::NotFound.
     context.parameters = vec![String::from("registered_missing/1")];
-    let missing_file =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let missing_file = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match missing_file {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::NotFound);
@@ -197,8 +238,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
     }
 
     context.parameters = vec![String::from("recipe_002_invalid")];
-    let invalid_recipe =
-        execute_with(&context, |_| true, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let invalid_recipe = execute_with(
+        &context,
+        |_| ContainerState::Running,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match invalid_recipe {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::MissingPodRegistry);
@@ -208,26 +254,27 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
 
     context.config.simulate = false;
     context.parameters = vec![String::from("recipe_001_valid")];
-    let not_running_recipe = execute_with(
-        &context,
-        |_| false,
-        |_| panic!("container_exists must not be called for managed recipes"),
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap_err();
-    match not_running_recipe {
-        PodError::Recipe(recipe_error) => {
-            assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotRunning);
-            assert_eq!(recipe_error.token.as_deref(), Some("si_po-1"));
+    for non_running_state in [ContainerState::NotRunning, ContainerState::NotFound] {
+        let not_running_recipe =
+            execute_with(&context, |_| non_running_state, &mut stdout, &mut stderr).unwrap_err();
+        match not_running_recipe {
+            PodError::Recipe(recipe_error) => {
+                assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotRunning);
+                assert_eq!(recipe_error.token.as_deref(), Some("si_po-1"));
+            }
+            other => panic!("expected PodError::Recipe(ContainerNotRunning), got {other:?}"),
         }
-        other => panic!("expected PodError::Recipe(ContainerNotRunning), got {other:?}"),
     }
 
     // Stopped unmanaged container exists in Podman -> CliErrorKind::ContainerNotRunning.
     context.parameters = vec![String::from("my_stopped_container")];
-    let stopped_direct =
-        execute_with(&context, |_| false, |_| true, &mut stdout, &mut stderr).unwrap_err();
+    let stopped_direct = execute_with(
+        &context,
+        |_| ContainerState::NotRunning,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match stopped_direct {
         PodError::Cli(cli_error) => {
             assert_eq!(cli_error.kind, CliErrorKind::ContainerNotRunning);
@@ -238,8 +285,13 @@ fn execute_with_rejects_missing_or_invalid_recipes_and_distinguishes_stopped_unm
 
     // Nonexistent unmanaged container -> CliErrorKind::TargetNotFound.
     context.parameters = vec![String::from("my_custom_container")];
-    let missing_direct =
-        execute_with(&context, |_| false, |_| false, &mut stdout, &mut stderr).unwrap_err();
+    let missing_direct = execute_with(
+        &context,
+        |_| ContainerState::NotFound,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match missing_direct {
         PodError::Cli(cli_error) => {
             assert_eq!(cli_error.kind, CliErrorKind::TargetNotFound);
@@ -297,7 +349,13 @@ fn execute_with_simulates_single_multi_direct_and_unreferenced_pod_targets() {
         context.parameters = vec![String::from(target)];
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        execute_with(&context, |_| false, |_| false, &mut stdout, &mut stderr).unwrap();
+        execute_with(
+            &context,
+            |_| ContainerState::NotFound,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(stdout).unwrap(), expected_output);
         assert!(stderr.is_empty());
     }
@@ -311,8 +369,7 @@ fn execute_with_simulates_single_multi_direct_and_unreferenced_pod_targets() {
     let mut fallback_stderr = Vec::new();
     execute_with(
         &context,
-        |_| false,
-        |_| false,
+        |_| ContainerState::NotFound,
         &mut fallback_stdout,
         &mut fallback_stderr,
     )

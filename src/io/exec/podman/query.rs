@@ -28,6 +28,14 @@ const PS_FORMAT: &str = r#"{{.ID}}{{"\x1f"}}{{.Image}}{{"\x1f"}}{{json .Command}
 /// ASCII Record Separator (`0x1E`) terminating records in Podman `--format` query output.
 pub const RECORD_DELIMITER: char = '\x1e';
 
+/// Runtime existence and execution state of a Podman container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerState {
+    NotFound,
+    NotRunning,
+    Running,
+}
+
 /// Executes `podman --version` and evaluates whether the installed Podman CLI is version 5.8.0 or higher.
 #[must_use]
 pub fn check_version() -> bool {
@@ -47,6 +55,12 @@ pub fn container_exists(container_name: &str) -> bool {
 #[must_use]
 pub fn container_running(container_name: &str) -> bool {
     container_running_with(container_name, &mut super::run_podman_capture)
+}
+
+/// Executes `podman container inspect -f '{{.State.Status}}' <container_name>` once and classifies the container as [`ContainerState::Running`], [`ContainerState::NotRunning`], or [`ContainerState::NotFound`].
+#[must_use]
+pub fn container_state(container_name: &str) -> ContainerState {
+    container_state_with(container_name, &mut super::run_podman_capture)
 }
 
 /// Executes `podman pod exists <pod_name>` and returns `true` when the pod exists in local storage.
@@ -116,8 +130,17 @@ fn container_running_with<F>(container_name: &str, capture: &mut F) -> bool
 where
     F: FnMut(&[&str]) -> Option<String>,
 {
+    container_state_with(container_name, capture) == ContainerState::Running
+}
+
+/// Inspects `container_name` via `capture` in a single query, distinguishing running, stopped, and missing containers.
+#[must_use]
+fn container_state_with<F>(container_name: &str, capture: &mut F) -> ContainerState
+where
+    F: FnMut(&[&str]) -> Option<String>,
+{
     if !string::is_valid_unmanaged_container_name(container_name) {
-        return false;
+        return ContainerState::NotFound;
     }
     let Some(output) = capture(&[
         "container",
@@ -126,9 +149,13 @@ where
         "{{.State.Status}}",
         container_name,
     ]) else {
-        return false;
+        return ContainerState::NotFound;
     };
-    is_running_container_status(&output)
+    if is_running_container_status(&output) {
+        ContainerState::Running
+    } else {
+        ContainerState::NotRunning
+    }
 }
 
 /// Extracts the raw semantic version token from a `"podman version <semver>"` output line.

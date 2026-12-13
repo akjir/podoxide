@@ -67,7 +67,10 @@ where
     cli::parse_args(&mut context, arguments)?;
     log::set_debug_enabled(context.flags.debug());
     log::write_debug(stderr, "Debug mode is enabled.");
-    if context.uses_config_file() && context.config.path != Path::new(DEFAULT_CONFIG_PATH) {
+    if log::is_debug_enabled()
+        && context.uses_config_file()
+        && context.config.path != Path::new(DEFAULT_CONFIG_PATH)
+    {
         log::write_debug(
             stderr,
             &format!("Config '{}' is used.", context.config.path.display()),

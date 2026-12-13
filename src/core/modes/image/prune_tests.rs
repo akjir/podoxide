@@ -196,6 +196,16 @@ abcd1234efgh\x1fsha256:shared\x1fmy-repo\x1flatest\x1f100 MB\x1f2 weeks ago\x1e\
 abcd1234efgh\x1fsha256:shared\x1fmy-repo\x1fstable\x1f100 MB\x1f2 weeks ago\x1e\n";
 
     let mut no_in_use = || Ok(BTreeSet::new());
+    let mut empty_id_images = |_: bool| Some(String::from("\x1f\x1f\x1f\x1f\x1f\x1e\n"));
+    let empty_id_scan =
+        scan_prunable_images(true, true, &mut no_in_use, &mut empty_id_images).unwrap();
+    assert_eq!(
+        empty_id_scan.image_count, 0,
+        "records with empty id and long_id must be ignored"
+    );
+    assert!(empty_id_scan.preview_entries.is_empty());
+    assert_eq!(empty_id_scan.total_bytes, 0);
+
     let mut multi_tag_images = |_: bool| Some(String::from(multi_tag_output));
     let scan = scan_prunable_images(true, true, &mut no_in_use, &mut multi_tag_images).unwrap();
     assert_eq!(scan.image_count, 1, "shared long_id must count as 1 image");
