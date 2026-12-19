@@ -1,14 +1,329 @@
 {
-	"folders": [
-		{
-			"path": "."
-		}
-	],
-	"settings": {
-		"editor.insertSpaces": true,
-		"editor.tabSize": 4,
-		"files.insertFinalNewline": true,
-		"files.trimTrailingWhitespace": true,
-		"outline.collapseItems": "alwaysCollapse"
-	}
+    "folders": [
+        {
+            "name": "podoxide",
+            "path": "."
+        }
+    ],
+    "settings": {
+        "[markdown]": {
+            "files.trimTrailingWhitespace": true
+        },
+        "[rust]": {
+            "editor.defaultFormatter": "rust-lang.rust-analyzer",
+            "editor.formatOnSave": true,
+            "editor.rulers": [
+                100
+            ]
+        },
+        "[yaml]": {
+            "editor.tabSize": 2
+        },
+        "editor.detectIndentation": false,
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4,
+        "files.associations": {
+            "*.conf": "plaintext",
+            "*.pod": "plaintext",
+            ".pods-completion.bash": "shellscript"
+        },
+        "files.eol": "\n",
+        "files.exclude": {
+            "**/*.rs.bk": true,
+            "**/mutants.out*": true,
+            "**/rustc-ice-*.txt": true
+        },
+        "files.insertFinalNewline": true,
+        "files.trimFinalNewlines": true,
+        "files.trimTrailingWhitespace": true,
+        "files.watcherExclude": {
+            "**/.test/**": true,
+            "**/mutants.out*/**": true,
+            "**/target/**": true
+        },
+        "outline.collapseItems": "alwaysCollapse",
+        "rust-analyzer.cargo.allTargets": true,
+        "rust-analyzer.cargo.buildScripts.enable": true,
+        "rust-analyzer.cargo.targetDir": true,
+        "rust-analyzer.check.allTargets": true,
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.checkOnSave": true,
+        "rust-analyzer.files.exclude": [
+            ".test"
+        ],
+        "rust-analyzer.imports.granularity.enforce": true,
+        "rust-analyzer.imports.granularity.group": "module",
+        "rust-analyzer.imports.group.enable": true,
+        "rust-analyzer.imports.merge.glob": false,
+        "search.exclude": {
+            "**/.test": true,
+            "**/mutants.out*": true,
+            "**/target": true
+        }
+    },
+    "extensions": {
+        "recommendations": [
+            "redhat.vscode-yaml",
+            "rust-lang.rust-analyzer",
+            "tamasfe.even-better-toml",
+            "vadimcn.vscode-lldb"
+        ]
+    },
+    "tasks": {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "cargo: build",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "build"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "group": {
+                    "kind": "build",
+                    "isDefault": true
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ],
+                "presentation": {
+                    "reveal": "silent",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: build release",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "build",
+                    "--release",
+                    "--locked"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "group": "build",
+                "problemMatcher": [
+                    "$rustc"
+                ],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: fmt",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "fmt"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "problemMatcher": [],
+                "presentation": {
+                    "reveal": "silent",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: fmt check",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "fmt",
+                    "--",
+                    "--check"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "problemMatcher": [],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: clippy",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "clippy",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: test",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "test",
+                    "--locked"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}"
+                },
+                "group": {
+                    "kind": "test",
+                    "isDefault": true
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "cargo: doc check",
+                "type": "process",
+                "command": "cargo",
+                "args": [
+                    "doc",
+                    "--no-deps",
+                    "--locked"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder:podoxide}",
+                    "env": {
+                        "RUSTDOCFLAGS": "-D warnings"
+                    }
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                }
+            },
+            {
+                "label": "verify: ci",
+                "dependsOrder": "sequence",
+                "dependsOn": [
+                    "cargo: fmt check",
+                    "cargo: clippy",
+                    "cargo: test",
+                    "cargo: doc check"
+                ],
+                "group": "test",
+                "problemMatcher": []
+            }
+        ]
+    },
+    "launch": {
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "type": "lldb",
+                "request": "launch",
+                "name": "Debug pods (config inspect)",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=pods",
+                        "--package=podoxide"
+                    ],
+                    "filter": {
+                        "name": "pods",
+                        "kind": "bin"
+                    }
+                },
+                "args": [
+                    "--debug",
+                    "config",
+                    "inspect"
+                ],
+                "cwd": "${workspaceFolder:podoxide}"
+            },
+            {
+                "type": "lldb",
+                "request": "launch",
+                "name": "Debug pods (--simulate up recipe)",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=pods",
+                        "--package=podoxide"
+                    ],
+                    "filter": {
+                        "name": "pods",
+                        "kind": "bin"
+                    }
+                },
+                "args": [
+                    "--debug",
+                    "--simulate",
+                    "up",
+                    "recipe"
+                ],
+                "cwd": "${workspaceFolder:podoxide}"
+            },
+            {
+                "type": "lldb",
+                "request": "launch",
+                "name": "Debug library unit tests (podoxide)",
+                "cargo": {
+                    "args": [
+                        "test",
+                        "--no-run",
+                        "--lib",
+                        "--package=podoxide"
+                    ],
+                    "filter": {
+                        "name": "podoxide",
+                        "kind": "lib"
+                    }
+                },
+                "args": [],
+                "cwd": "${workspaceFolder:podoxide}"
+            },
+            {
+                "type": "lldb",
+                "request": "launch",
+                "name": "Debug binary unit tests (pods)",
+                "cargo": {
+                    "args": [
+                        "test",
+                        "--no-run",
+                        "--bin=pods",
+                        "--package=podoxide"
+                    ],
+                    "filter": {
+                        "name": "pods",
+                        "kind": "bin"
+                    }
+                },
+                "args": [],
+                "cwd": "${workspaceFolder:podoxide}"
+            }
+        ]
+    }
 }

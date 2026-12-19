@@ -238,7 +238,7 @@ podoxide/
 | `Cargo.toml`                | Defines crate metadata, MSRV (`1.88`), workspace lints, library and binary targets, and release optimizations. |
 | `build.rs`                  | Runs the Cargo build script delegating compile-time Git version and rerun directive emission to `build_metadata.rs`. |
 | `build_metadata.rs`         | Implements pure Git version formatting, output validation, worktree path resolution, and Cargo rerun directive generation shared by `build.rs` and `tests/build_script.rs`. |
-| `podoxide.code-workspace`   | Defines editor workspace formatting settings (4-space indentation, final newlines, trailing-whitespace trimming). |
+| `podoxide.code-workspace`   | Defines editor workspace settings (4-space indentation, LF/newline/whitespace hygiene, file associations and exclusions, `rust-analyzer` Clippy/import rules), recommended extensions, Cargo verification tasks, and LLDB debug launch configurations. |
 | `pods.conf`                 | Provides the root configuration template embedded and written by `pods init`. |
 | `PSL_SPEC.md`               | Specifies the PodScript Language (PSL) syntax, lexical grammar, block schemas, and parser resource bounds. |
 | `recipe.pod`                | Provides the root recipe template embedded and written by `pods init`. |

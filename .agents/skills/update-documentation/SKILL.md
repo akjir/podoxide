@@ -1,7 +1,7 @@
 ---
 name: update-documentation
 description: >-
-  Maintain and update README.md, USAGE.md, PSL_SPEC.md, .pods-completion.bash, and root .pod / .conf templates. Activate whenever editing documentation or when CLI modes, aliases, actions, options, targeting rules, config/recipe schemas, or system requirements change.
+  Maintain and update README.md, USAGE.md, PSL_SPEC.md, .pods-completion.bash, podoxide.code-workspace, and root .pod / .conf templates. Activate whenever editing documentation or when CLI modes, aliases, actions, options, targeting rules, config/recipe schemas, workspace tooling, or system requirements change.
 ---
 
 # Updating Documentation
@@ -11,6 +11,7 @@ description: >-
 * **`USAGE.md` (CLI & Schema Reference):** Single Source of Truth for all CLI modes, 3-letter aliases (`cmd`, `cfg`, `con`, `img`, `log`, `rec`), default actions (`up`, `down`, `create`, `remove`, `start`, `stop`, `restart`, `reload`, `update`, `status`, `help`, `version`), mode sub-actions, flags, targeting rules, and `pods.conf` / `*.pod` field schemas.
 * **`PSL_SPEC.md` (Language Specification):** Single Source of Truth for the PodScript Language (`PSL`) lexical rules, root-block grammar, parser bounds, and canonical syntax used in `pods.conf` and `*.pod`.
 * **`.pods-completion.bash` & Templates:** Update `.pods-completion.bash` whenever CLI modes, aliases, actions, or flags change. Keep root `pods.conf`, `recipe.pod`, and CLI `help` output synchronized with `USAGE.md` and `PSL_SPEC.md`.
+* **`podoxide.code-workspace`:** Keep editor settings, file associations and exclusions, `rust-analyzer` rules, extension recommendations, Cargo verification tasks, and LLDB launch profiles aligned with `Cargo.toml`, `rustfmt.toml`, `.gitignore`, and `.github/workflows/ci.yml`.
 
 ## 2. `README.md` Structure (<130 Lines)
 Omit a Table of Contents. Maintain this exact section order:

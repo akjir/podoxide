@@ -25,7 +25,7 @@ Enforce strict bottom-up module dependencies with zero circular imports (`P-ACYC
 - **Podoxide-Specific Rust Rules:**
   - **License Header (`P-LICENSE-HEADER`):** Place the 2-line SPDX header (`// SPDX-License-Identifier: GPL-3.0-or-later` and `// Copyright (C) 2026 Stefan Stark`) at the top of every `.rs` file (and `#` equivalent in `.pods-completion.bash`), followed by one blank line before `//!` module docs.
   - **Zero-Dependency Imports (`P-STDLIB-ONLY`):** Keep `[dependencies]` and `[dev-dependencies]` empty (`std`-only). Library modules use two import groups (`std::`, then `crate::`/`self::`/`super::`); `src/main.rs` and integration tests use `std::` then `podoxide::`.
-  - **Formatting Config:** Preserve `rustfmt.toml` (`edition = "2024"`, `tab_spaces = 4`, `max_width = 100`, Unix LF, `reorder_imports = false`).
+  - **Formatting & Workspace Config:** Preserve `rustfmt.toml` (`edition = "2024"`, `tab_spaces = 4`, `max_width = 100`, Unix LF, `reorder_imports = false`) and keep `podoxide.code-workspace` aligned with repository formatting, `rust-analyzer`, Cargo target, task, launch, file association, and exclusion settings.
 
 ## 4. PSL (`pods.conf` / `*.pod`) & CLI Safeguards
 - **Normative Specification & Spec-Driven TDD:** Treat [`PSL_SPEC.md`](PSL_SPEC.md) as the normative Single Source of Truth for PSL grammar, error conditions, and parser bounds (`P-BOUND-ALLOC`). On `PSL_SPEC.md` changes, follow Spec-Driven TDD: update unit/integration tests FIRST, verify failure via `cargo test`, and update `src/io/psl/` SECOND.
@@ -34,5 +34,5 @@ Enforce strict bottom-up module dependencies with zero circular imports (`P-ACYC
 
 ## 5. Testing, Documentation & Verification
 - **Testing (alongside `rust-standards` Section 6 `M-*` rules):** Mirror production modules in unit and integration tests covering `M-EXHAUSTIVE-STATE-TESTS`, `M-FALLBACK-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-DELIM-INJECT-TESTS` (including PSL delimiter/quote injection), `M-PATH-EDGE-TESTS`, and `M-IO-TESTS` (isolated temp dirs, memory cursors, and mock executors).
-- **Documentation & Sync:** Keep `USAGE.md`, `README.md`, `PSL_SPEC.md`, `ARCHITECTURE.md`, `AGENTS.md`, `.pods-completion.bash`, CLI help output, and root `pods.conf` / `recipe.pod` templates synchronized per **`update-documentation`** (updating `.pods-completion.bash` and `USAGE.md` in the same step whenever CLI modes, aliases, actions, or flags change). Follow **`changelog-updater`** for `CHANGELOG.md` and **`podoxide-dev-workflow`** for the edit-verify cycle.
+- **Documentation & Sync:** Keep `USAGE.md`, `README.md`, `PSL_SPEC.md`, `ARCHITECTURE.md`, `AGENTS.md`, `podoxide.code-workspace`, `.pods-completion.bash`, CLI help output, and root `pods.conf` / `recipe.pod` templates synchronized per **`update-documentation`** (updating `.pods-completion.bash` and `USAGE.md` in the same step whenever CLI modes, aliases, actions, or flags change). Follow **`changelog-updater`** for `CHANGELOG.md` and **`podoxide-dev-workflow`** for the edit-verify cycle.
 - **Verification:** Run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` after every code modification.

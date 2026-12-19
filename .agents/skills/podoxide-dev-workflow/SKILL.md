@@ -28,4 +28,4 @@ Follow `AGENTS.md` strictly throughout every step below. Always activate and enf
    - Audit changes against `rust-standards` Sections 1 through 5 (heap/allocation efficiency, flat loops, `P-NO-DEAD-CODE`, `P-NO-IGNORE`) and verify `P-LICENSE-HEADER`.
    - Never refactor, compress, or split existing production or test files solely to reduce line count (`P-FILE-SIZE`).
 5. **Test & Lint:** Run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` after every modification.
-6. **Sync Docs, Templates & Changelog:** Follow **`update-documentation`** (`USAGE.md`, `README.md`, `PSL_SPEC.md`, CLI help, `.pods-completion.bash`, `pods.conf`, `recipe.pod`, `ARCHITECTURE.md`, `AGENTS.md`) and **`changelog-updater`** (`CHANGELOG.md`).
+6. **Sync Docs, Workspace, Templates & Changelog:** Follow **`update-documentation`** (`USAGE.md`, `README.md`, `PSL_SPEC.md`, CLI help, `.pods-completion.bash`, `podoxide.code-workspace`, `pods.conf`, `recipe.pod`, `ARCHITECTURE.md`, `AGENTS.md`) and **`changelog-updater`** (`CHANGELOG.md`).

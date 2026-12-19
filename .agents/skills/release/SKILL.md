@@ -47,7 +47,7 @@ Align all version-bearing files to `X.Y.Z`:
 ## 5. Post-Bump Verification & Release Build
 1. Re-run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`, and `cargo build --release --locked` to confirm all gates pass with the updated `Cargo.toml` and `Cargo.lock`.
 2. Verify `target/release/pods` exists, is non-empty, and `./target/release/pods version` starts with `Podoxide X.Y.Z+` (no leading `v`).
-3. Verify `cargo package --list --allow-dirty` excludes repository-internal files and directories (`.agents/`, `.github/`, `.test/`, `AGENTS.md`, `rustfmt.toml`).
+3. Verify `cargo package --list --allow-dirty` excludes repository-internal files and directories (`.agents/`, `.github/`, `.test/`, `AGENTS.md`, `podoxide.code-workspace`, `rustfmt.toml`).
 
 ## 6. Git Commit, Tag (`X.Y.Z`), & Push
 1. Stage all release changes (`git add -A`) and inspect `git status --short` and `git diff --cached --stat` to confirm only intended version and changelog files are staged and no temporary, ignored, or `.test/` files are included.
