@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Delegate Bash tab-completion to an offline built-in completion command in `pods` instead of parsing configuration and recipe files in shell code.
+- Skip absent pods and containers during `pods reload` and `pods update` teardown, and abort before recreating resources if tearing down an existing resource fails.
+- Reduce heap allocations and redundant validation passes during container creation, volume formatting, PSL scanning, and multi-target lifecycle execution.
+
+### Fixed
+
+- Remove duplicate simulate-mode log output during `pods init --simulate` and clean up a newly created `recipe.pod` if creating `pods.conf` fails.
+- Reject trailing characters after quoted PSL tokens, empty flags in `option` directives, and mismatched single-quote escapes in `option` values with clear diagnostics.
+- Respect effective simulation settings consistently during `pods update`, `pods image update`, `pods config edit`, `pods recipe edit`, and `pods connect`, and retry interrupted reads when capturing command output.
+- Prevent `pods config inspect` from printing the 4096-line truncation notice when group expansion stops only due to maximum nesting depth, and detect deleted or build-script worktree changes in compile-time version metadata.
+
+### Security
+
+- Harden file reads against blocking special files, TTY checks against spoofed terminal state, directory listings with bounded entry caps, and subprocess capture against unbounded output.
+- Block quoted flag smuggling and bundled short-flag overrides (`-tv`, `-qp`, `-qn`) in recipe `option` directives, harden `.pods-completion.bash` against shell function shadowing, `BASH_REMATCH` mutation, and `set -euo pipefail` failures, and prevent `~//` path escapes during completion.
+- Pin GitHub Actions workflows to immutable commit SHAs, enforce repository and tag verification during GitHub Release publishing, and run musl test and release verification in CI.
+
 ## [1.1.0] - 2026-12-13
 
 ### Changed

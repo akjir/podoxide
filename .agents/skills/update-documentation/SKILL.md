@@ -10,8 +10,9 @@ description: >-
 * **`README.md` (Project Entry Point):** Keep under 130 lines. Do NOT copy detailed CLI flag tables, sub-action matrices, target resolution rules, or PSL grammar/file templates into `README.md`. Update `README.md` ONLY when top-level CLI modes, 3-letter aliases, lifecycle action names, system requirements, installation steps, or repository document links change.
 * **`USAGE.md` (CLI & Schema Reference):** Single Source of Truth for all CLI modes, 3-letter aliases (`cmd`, `cfg`, `con`, `img`, `log`, `rec`), default actions (`up`, `down`, `create`, `remove`, `start`, `stop`, `restart`, `reload`, `update`, `status`, `help`, `version`), mode sub-actions, flags, targeting rules, and `pods.conf` / `*.pod` field schemas.
 * **`PSL_SPEC.md` (Language Specification):** Single Source of Truth for the PodScript Language (`PSL`) lexical rules, root-block grammar, parser bounds, and canonical syntax used in `pods.conf` and `*.pod`.
-* **`.pods-completion.bash` & Templates:** Update `.pods-completion.bash` whenever CLI modes, aliases, actions, or flags change. Keep root `pods.conf`, `recipe.pod`, and CLI `help` output synchronized with `USAGE.md` and `PSL_SPEC.md`.
-* **`podoxide.code-workspace`:** Keep editor settings, file associations and exclusions, `rust-analyzer` rules, extension recommendations, Cargo verification tasks, and LLDB launch profiles aligned with `Cargo.toml`, `rustfmt.toml`, `.gitignore`, and `.github/workflows/ci.yml`.
+* **Completion & Templates:** Offline Bash completion logic lives in `src/core/completion/` (`pods __complete`), with `.pods-completion.bash` kept as a thin shell wrapper. Keep `src/core/completion/`, declarative CLI help (`src/core/modes/help.rs`), root `pods.conf`, and `recipe.pod` synchronized with `USAGE.md` and `PSL_SPEC.md`.
+* **`ARCHITECTURE.md`:** Maintain a concise directory-level responsibility and layer map rather than a per-file catalog.
+* **`podoxide.code-workspace`:** Keep editor settings, file associations and exclusions, `rust-analyzer` rules, extension recommendations, Cargo verification tasks, and LLDB launch profiles aligned with `Cargo.toml`, `rustfmt.toml`, `.gitignore`, and `.github/workflows/verify.yml`.
 
 ## 2. `README.md` Structure (<130 Lines)
 Omit a Table of Contents. Maintain this exact section order:
@@ -21,7 +22,7 @@ Omit a Table of Contents. Maintain this exact section order:
 4. **`## Installation`:** Copy-paste ready `git clone`, `cargo build --release`, `install`, and `.pods-completion.bash` commands.
 5. **`## Quick Start`:** Self-contained numbered commands (`pods init`, `pods config inspect`, `pods --simulate up recipe`, `pods up recipe`, `pods status`, `pods down recipe`).
 6. **`## CLI Overview & Documentation`:** General mode-driven syntax block, 3-column summary table (`Mode / Scope | Alias | Primary Purpose`), and links to `[USAGE.md](USAGE.md)`, `[PSL_SPEC.md](PSL_SPEC.md)`, `[ARCHITECTURE.md](ARCHITECTURE.md)`, and `[CHANGELOG.md](CHANGELOG.md)`.
-7. **`## Development`:** Self-contained `cargo build`, `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` commands.
+7. **`## Development`:** Self-contained `cargo build`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` commands.
 8. **`## Disclaimer & License`:** 2-sentence warranty disclaimer and GPL-3.0 link to `[LICENSE](LICENSE)`.
 
 ## 3. `USAGE.md` Structure (Complete Technical Reference)

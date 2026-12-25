@@ -4,21 +4,24 @@
 //! Unit tests for shared target resolution and recipe discovery helpers in [`super`].
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs as std_fs;
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::core::config::{Config, DEFAULT_CONFIG_PATH};
+use crate::core::config::Config;
 use crate::core::container;
 use crate::core::context::Context;
-use crate::core::pod;
+use crate::core::recipe;
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::system::fs::{self, TestTempDir};
+use crate::io::system::fs;
+use crate::io::system::test_support::{TestTempDir, write_sample_workspace};
 use super::{
-    RecipeInspection, RecipeStatus, collect_container_specs, execute_lifecycle_action,
-    inspect_recipe, list_unreferenced_recipes, resolve_container_targets,
-    split_recipe_container_spec,
+    RecipeInspection, RecipeStatus, build_recipe_path, collect_container_specs,
+    execute_lifecycle_action, inspect_recipe, list_unreferenced_recipes,
+    require_registered_recipe_name, resolve_container_targets, split_recipe_container_spec,
 };
 
 const ALPHA_RECIPE_PSL: &str = "\
@@ -40,6 +43,73 @@ container *app {
     image alpine:latest
 }
 ";
+
+#[test]
+fn build_recipe_path_and_require_registered_recipe_name_validate_inputs() {
+    let (_workspace, config_path) = write_sample_workspace("recipe_validate");
+    let mut context = Context::new();
+    context.config = Config::load(&config_path).unwrap();
+
+    let missing_error = require_registered_recipe_name(&context).unwrap_err();
+    match missing_error {
+        PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
+        other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
+    }
+
+    context.parameters = vec![String::from("recipe"), String::from("extra")];
+    let extra_error = require_registered_recipe_name(&context).unwrap_err();
+    match extra_error {
+        PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::TooManyArguments),
+        other => panic!("expected PodError::Cli(TooManyArguments), got {other:?}"),
+    }
+
+    for invalid_target in ["", "   ", "@all", "recipe/db", "-flag", ".", ".."] {
+        context.parameters = vec![String::from(invalid_target)];
+        let error = require_registered_recipe_name(&context).unwrap_err();
+        match error {
+            PodError::Cli(cli_error) => {
+                assert_eq!(cli_error.kind, CliErrorKind::InvalidTarget);
+            }
+            other => panic!(
+                "expected PodError::Cli(InvalidTarget) for {invalid_target:?}, got {other:?}"
+            ),
+        }
+    }
+
+    context.parameters = vec![String::from("unknown")];
+    let unknown_error = require_registered_recipe_name(&context).unwrap_err();
+    match unknown_error {
+        PodError::Config(config_error) => {
+            assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
+        }
+        other => panic!("expected PodError::Config(RecipeNotFound), got {other:?}"),
+    }
+
+    context.parameters = vec![String::from("recipe")];
+    assert_eq!(require_registered_recipe_name(&context).unwrap(), "recipe");
+    assert_eq!(
+        build_recipe_path(Path::new("."), "recipe").unwrap(),
+        PathBuf::from("./recipe.pod")
+    );
+
+    let non_utf8_dir = PathBuf::from(OsString::from_vec(vec![b'/', 0xFF]));
+    for invalid_dir in [
+        Path::new(""),
+        Path::new("../recipes"),
+        Path::new("-recipes"),
+        non_utf8_dir.as_path(),
+    ] {
+        let error = build_recipe_path(invalid_dir, "recipe").unwrap_err();
+        match error {
+            PodError::Config(config_error) => {
+                assert_eq!(config_error.kind, ConfigErrorKind::InvalidPath);
+            }
+            other => {
+                panic!("expected PodError::Config(InvalidPath) for {invalid_dir:?}, got {other:?}")
+            }
+        }
+    }
+}
 
 #[test]
 fn execute_lifecycle_action_distinguishes_group_and_recipe_sharing_name() {
@@ -76,11 +146,29 @@ recipes {
     let mut context = Context::new();
     context.config = config;
 
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     context.parameters = vec![String::from("alpha")];
-    assert!(execute_lifecycle_action(&context, pod::up, container::up).is_ok());
+    assert!(
+        execute_lifecycle_action(
+            &context,
+            recipe::up,
+            container::up,
+            &mut stdout,
+            &mut stderr
+        )
+        .is_ok()
+    );
 
     context.parameters = vec![String::from("@alpha")];
-    let missing_beta = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let missing_beta = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match missing_beta {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::NotFound);
@@ -89,10 +177,26 @@ recipes {
     }
 
     fs::write_file(&recipes_dir.join("beta.pod"), BETA_RECIPE_PSL).unwrap();
-    assert!(execute_lifecycle_action(&context, pod::up, container::up).is_ok());
+    assert!(
+        execute_lifecycle_action(
+            &context,
+            recipe::up,
+            container::up,
+            &mut stdout,
+            &mut stderr
+        )
+        .is_ok()
+    );
 
     context.parameters = vec![String::from("stack")];
-    let stack_as_recipe = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let stack_as_recipe = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match stack_as_recipe {
         PodError::Config(config_error) => {
             assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -104,8 +208,11 @@ recipes {
 
 #[test]
 fn execute_lifecycle_action_handles_container_targets_and_rejects_invalid_specs() {
+    let (_workspace, config_path) = write_sample_workspace("targets_containers");
     let mut context = Context::new();
-    context.config = Config::load(Path::new(DEFAULT_CONFIG_PATH)).unwrap();
+    context.config = Config::load(&config_path).unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
 
     context.parameters = vec![
         String::from("recipe/1"),
@@ -115,14 +222,36 @@ fn execute_lifecycle_action_handles_container_targets_and_rejects_invalid_specs(
         String::from("recipe/app"),
     ];
     let specs = collect_container_specs(&context).unwrap();
-    let (recipes, resolved) = resolve_container_targets(&context.config, &specs).unwrap();
-    assert_eq!(resolved, vec![("recipe", 0), ("recipe", 1)]);
-    assert_eq!(recipes["recipe"].containers[0].name, "example-stack-db");
-    assert_eq!(recipes["recipe"].containers[1].name, "example-stack-app");
-    assert!(execute_lifecycle_action(&context, pod::up, container::up).is_ok());
+    let resolved = resolve_container_targets(&context.config, &specs).unwrap();
+    assert_eq!(resolved.targets, vec![("recipe", 0), ("recipe", 1)]);
+    assert_eq!(
+        resolved.recipes["recipe"].containers[0].name,
+        "example-stack-db"
+    );
+    assert_eq!(
+        resolved.recipes["recipe"].containers[1].name,
+        "example-stack-app"
+    );
+    assert!(
+        execute_lifecycle_action(
+            &context,
+            recipe::up,
+            container::up,
+            &mut stdout,
+            &mut stderr
+        )
+        .is_ok()
+    );
 
     context.parameters = vec![String::from("unknown_recipe/1")];
-    let unknown_recipe = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let unknown_recipe = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match unknown_recipe {
         PodError::Config(config_error) => {
             assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -131,7 +260,14 @@ fn execute_lifecycle_action_handles_container_targets_and_rejects_invalid_specs(
     }
 
     context.parameters = vec![String::from("recipe/missing")];
-    let unknown_container = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let unknown_container = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match unknown_container {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
@@ -140,19 +276,46 @@ fn execute_lifecycle_action_handles_container_targets_and_rejects_invalid_specs(
     }
 
     context.parameters = vec![String::from("recipe"), String::from("recipe/1")];
-    let mixed_pod_first = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let mixed_pod_first = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match mixed_pod_first {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MixedTargets),
         other => panic!("expected PodError::Cli(MixedTargets), got {other:?}"),
     }
 
     context.parameters = vec![String::from("recipe/1"), String::from("recipe")];
-    let mixed_container_first =
-        execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let mixed_container_first = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match mixed_container_first {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MixedTargets),
         other => panic!("expected PodError::Cli(MixedTargets), got {other:?}"),
     }
+
+    context.parameters = vec![String::from("unknown_recipe/1"), String::from("recipe")];
+    let unknown_before_mixed = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unknown_before_mixed,
+        PodError::Cli(cli_error) if cli_error.kind == CliErrorKind::MixedTargets
+    ));
 
     let invalid_targets = [
         "recipe/",
@@ -166,8 +329,13 @@ fn execute_lifecycle_action_handles_container_targets_and_rejects_invalid_specs(
     ];
     for target in invalid_targets {
         context.parameters = vec![String::from(target)];
-        let Err(PodError::Cli(error)) = execute_lifecycle_action(&context, pod::up, container::up)
-        else {
+        let Err(PodError::Cli(error)) = execute_lifecycle_action(
+            &context,
+            recipe::up,
+            container::up,
+            &mut stdout,
+            &mut stderr,
+        ) else {
             panic!("expected PodError::Cli(InvalidTarget) for {target}");
         };
         assert_eq!(error.kind, CliErrorKind::InvalidTarget);
@@ -210,12 +378,20 @@ fn execute_lifecycle_action_handles_numeric_container_names_and_upfront_pod_vali
     let mut context = Context::new();
     context.config = config;
 
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let mut recorded = Vec::new();
     context.parameters = vec![String::from("num_two/1")];
-    execute_lifecycle_action(&context, pod::up, |item, _, _| {
-        recorded.push(item.name.clone());
-        Ok(ExecOutcome::Succeeded)
-    })
+    execute_lifecycle_action(
+        &context,
+        recipe::up,
+        |item, _, _, _, _| {
+            recorded.push(item.name.clone());
+            Ok(ExecOutcome::Succeeded)
+        },
+        &mut stdout,
+        &mut stderr,
+    )
     .unwrap();
     assert_eq!(
         recorded,
@@ -225,10 +401,16 @@ fn execute_lifecycle_action_handles_numeric_container_names_and_upfront_pod_vali
 
     recorded.clear();
     context.parameters = vec![String::from("num_five/1")];
-    execute_lifecycle_action(&context, pod::up, |item, _, _| {
-        recorded.push(item.name.clone());
-        Ok(ExecOutcome::Succeeded)
-    })
+    execute_lifecycle_action(
+        &context,
+        recipe::up,
+        |item, _, _, _, _| {
+            recorded.push(item.name.clone());
+            Ok(ExecOutcome::Succeeded)
+        },
+        &mut stdout,
+        &mut stderr,
+    )
     .unwrap();
     assert_eq!(
         recorded,
@@ -241,11 +423,13 @@ fn execute_lifecycle_action_handles_numeric_container_names_and_upfront_pod_vali
     assert!(
         execute_lifecycle_action(
             &context,
-            |_, _| {
+            |_, _, _, _| {
                 pod_calls += 1;
                 Ok(ExecOutcome::Succeeded)
             },
             container::up,
+            &mut stdout,
+            &mut stderr,
         )
         .is_err()
     );
@@ -257,17 +441,34 @@ fn execute_lifecycle_action_handles_numeric_container_names_and_upfront_pod_vali
 
 #[test]
 fn execute_lifecycle_action_rejects_empty_and_unknown_targets() {
+    let (_workspace, config_path) = write_sample_workspace("targets_empty");
     let mut context = Context::new();
-    context.config = Config::load(Path::new(DEFAULT_CONFIG_PATH)).unwrap();
+    context.config = Config::load(&config_path).unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
 
-    let empty_error = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let empty_error = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match empty_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
         other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
     }
 
     context.parameters = vec![String::from("unknown_recipe")];
-    let unknown_error = execute_lifecycle_action(&context, pod::up, container::up).unwrap_err();
+    let unknown_error = execute_lifecycle_action(
+        &context,
+        recipe::up,
+        container::up,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match unknown_error {
         PodError::Config(config_error) => {
             assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);

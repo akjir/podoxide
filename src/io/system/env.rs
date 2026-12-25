@@ -6,17 +6,18 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::str;
 
-use crate::core::log;
 use crate::error::{PodError, SystemError};
 use crate::utilities::string;
 
-const ELEVATED_PROMPT: &str = "Are you sure you want to continue? Type 'yes' to proceed: ";
-const ELEVATED_WARNING: &str = "Podoxide is running with elevated privileges (UID 0).";
-const INITIAL_PROC_LINE_CAPACITY: usize = 128;
 /// Maximum bytes read from standard input for an interactive confirmation prompt.
 pub const MAX_CONFIRMATION_BYTES: usize = 64;
+const ELEVATED_PROMPT: &str = "Are you sure you want to continue? Type 'yes' to proceed: ";
+const ELEVATED_WARNING_LINE: &[u8] =
+    b"WARNING: Podoxide is running with elevated privileges (UID 0).\n";
+const INITIAL_PROC_LINE_CAPACITY: usize = 128;
 const MAX_PROC_STATUS_BYTES: usize = 16 * 1024;
 const MAX_PROC_STATUS_LINE_BYTES: usize = 4096;
 const PROC_SELF_STATUS_PATH: &str = "/proc/self/status";
@@ -29,10 +30,10 @@ pub enum ConfirmationInput {
 }
 
 impl ConfirmationInput {
-    /// Detects whether process standard input is connected to an interactive terminal.
+    /// Detects whether both standard input and standard error are connected to interactive terminals.
     #[must_use]
     pub fn from_stdin() -> Self {
-        if io::stdin().is_terminal() {
+        if io::stdin().is_terminal() && io::stderr().is_terminal() {
             Self::Tty
         } else {
             Self::NonTty
@@ -42,8 +43,8 @@ impl ConfirmationInput {
 
 /// Evaluates whether the host operating system is Linux.
 #[must_use]
-pub fn check_os() -> bool {
-    env::consts::OS == "linux"
+pub const fn check_os() -> bool {
+    matches!(env::consts::OS.as_bytes(), b"linux")
 }
 
 /// Prompts the user on `stderr_writer` to confirm execution when running with elevated privileges.
@@ -61,7 +62,7 @@ where
     R: BufRead,
     E: Write,
 {
-    log::write_warning(stderr_writer, ELEVATED_WARNING);
+    stderr_writer.write_all(ELEVATED_WARNING_LINE)?;
     confirm_prompt(ELEVATED_PROMPT, input_mode, reader, stderr_writer)
 }
 
@@ -101,10 +102,23 @@ where
         let _ = stderr_writer.write_all(b"\n");
         let _ = stderr_writer.flush();
     }
-    if input.trim_end_matches(['\r', '\n']) != "yes" {
+    let response = input
+        .strip_suffix('\n')
+        .unwrap_or(&input)
+        .strip_suffix('\r')
+        .unwrap_or_else(|| input.strip_suffix('\n').unwrap_or(&input));
+    if response != "yes" {
         return Err(PodError::from(SystemError::AbortedExecution));
     }
     Ok(())
+}
+
+/// Returns the non-empty `HOME` directory path from the process environment, if set.
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Reads at most [`MAX_CONFIRMATION_BYTES`] bytes of a single line from `reader`, returning `Ok(None)` on EOF or when the line exceeds the byte bound.
@@ -194,7 +208,7 @@ mod tests {
     use std::io::{self, BufRead, Cursor, Read, Write};
 
     use crate::error::{PodError, SystemError};
-    use crate::io::system::fs::TestTempDir;
+    use crate::io::system::test_support::TestTempDir;
     use super::{
         ConfirmationInput, MAX_CONFIRMATION_BYTES, MAX_PROC_STATUS_BYTES,
         MAX_PROC_STATUS_LINE_BYTES, PROC_SELF_STATUS_PATH, check_os, confirm_elevated_execution,

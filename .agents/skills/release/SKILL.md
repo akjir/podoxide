@@ -24,12 +24,12 @@ Execute this end-to-end workflow autonomously whenever the user invokes `/releas
 
 ## 2. Pre-Release Verification Gate
 Run the full verification suite before modifying metadata:
-1. `cargo fmt -- --check` (zero formatting diffs).
-2. `cargo clippy --all-targets -- -D warnings` (zero warnings).
-3. `cargo test --locked` (all unit, integration, and doc tests must pass).
-4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked` (zero rustdoc warnings or broken intra-doc links).
+1. `cargo fmt --all -- --check` (zero formatting diffs).
+2. `cargo clippy --workspace --all-targets --locked -- -D warnings` (zero warnings).
+3. `cargo test --workspace --locked` (all unit, integration, and doc tests must pass).
+4. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` (zero rustdoc warnings or broken intra-doc links).
 5. `cargo build --release --locked` (clean optimized release binary build).
-6. If Rust `1.88` is installed locally (`rustup toolchain list | grep -q '^1\.88'`), also run `cargo +1.88 check --all-targets --locked` and `cargo +1.88 test --locked`.
+6. If Rust `1.88` is installed locally (`rustup toolchain list | grep -q '^1\.88'`), also run `cargo +1.88 check --workspace --all-targets --locked` and `cargo +1.88 test --workspace --locked`.
 If any check fails, abort the release immediately and report the exact failure.
 
 ## 3. Version Alignment
@@ -45,9 +45,9 @@ Align all version-bearing files to `X.Y.Z`:
 4. **No Empty `[Unreleased]`:** Never insert or leave an empty `## [Unreleased]` heading in `CHANGELOG.md`.
 
 ## 5. Post-Bump Verification & Release Build
-1. Re-run `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`, and `cargo build --release --locked` to confirm all gates pass with the updated `Cargo.toml` and `Cargo.lock`.
+1. Re-run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, and `cargo build --release --locked` to confirm all gates pass with the updated `Cargo.toml` and `Cargo.lock`.
 2. Verify `target/release/pods` exists, is non-empty, and `./target/release/pods version` starts with `Podoxide X.Y.Z+` (no leading `v`).
-3. Verify `cargo package --list --allow-dirty` excludes repository-internal files and directories (`.agents/`, `.github/`, `.test/`, `AGENTS.md`, `podoxide.code-workspace`, `rustfmt.toml`).
+3. Verify `cargo package --list --allow-dirty` excludes repository-internal files and directories (`.agents/`, `.github/`, `.test/`, `AGENTS.md`, `clippy.toml`, `podoxide.code-workspace`, `rustfmt.toml`).
 
 ## 6. Git Commit, Tag (`X.Y.Z`), & Push
 1. Stage all release changes (`git add -A`) and inspect `git status --short` and `git diff --cached --stat` to confirm only intended version and changelog files are staged and no temporary, ignored, or `.test/` files are included.

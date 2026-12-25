@@ -10,10 +10,14 @@ mod build_metadata;
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use self::build_metadata::WorktreeState;
+
+static TEMP_DIR_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDirGuard {
     path: PathBuf,
@@ -21,7 +25,11 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        let path = env::temp_dir().join(format!("podoxide_build_test_{}_{label}", process::id()));
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "podoxide_build_test_{}_{label}_{sequence}",
+            process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -32,6 +40,32 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn run_git_ok(working_dir: &Path, arguments: &[&str]) {
+    let mut command = Command::new("git");
+    command
+        .current_dir(working_dir)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(variable);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed in {}: {}",
+        working_dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -110,19 +144,6 @@ fn parsers_validate_git_outputs_and_reject_malformed_values() {
     );
 }
 
-fn run_git_ok(working_dir: &Path, arguments: &[&str]) {
-    let status = Command::new("git")
-        .current_dir(working_dir)
-        .args(arguments)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "git {arguments:?} failed in {}",
-        working_dir.display()
-    );
-}
-
 #[test]
 fn write_version_metadata_emits_clean_directives_outside_git() {
     let temp_dir = TempDirGuard::new("non_git");
@@ -162,12 +183,22 @@ fn write_version_metadata_handles_unborn_repo_packed_refs_dirty_and_worktree() {
 
     // Commit source and embedded template files and verify clean repo metadata before packed-refs exists.
     fs::write(main_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(main_repo.join("build.rs"), "fn main() {}\n").unwrap();
+    fs::write(main_repo.join("build_metadata.rs"), "// metadata\n").unwrap();
     fs::write(main_repo.join("pods.conf"), "general {}\n").unwrap();
     fs::write(main_repo.join("recipe.pod"), "pod demo {}\n").unwrap();
     fs::write(main_repo.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
     run_git_ok(
         &main_repo,
-        &["add", "Cargo.toml", "pods.conf", "recipe.pod", "src/lib.rs"],
+        &[
+            "add",
+            "Cargo.toml",
+            "build.rs",
+            "build_metadata.rs",
+            "pods.conf",
+            "recipe.pod",
+            "src/lib.rs",
+        ],
     );
     run_git_ok(&main_repo, &["commit", "-q", "-m", "initial commit"]);
 
@@ -237,4 +268,53 @@ fn write_version_metadata_handles_unborn_repo_packed_refs_dirty_and_worktree() {
         dirty_text.lines().next().unwrap().ends_with(".dev"),
         "expected .dev suffix after unstaged edit in worktree: {dirty_text:?}"
     );
+    run_git_ok(&worktree, &["checkout", "--", "src/lib.rs"]);
+
+    // Deleted tracked file must mark the worktree dirty.
+    fs::remove_file(worktree.join("pods.conf")).unwrap();
+    let mut deleted_output = Vec::new();
+    build_metadata::write_version_metadata(&worktree, "0.1.0", &mut deleted_output).unwrap();
+    let deleted_text = String::from_utf8(deleted_output).unwrap();
+    assert!(
+        deleted_text.lines().next().unwrap().ends_with(".dev"),
+        "expected .dev suffix after deleting tracked file: {deleted_text:?}"
+    );
+    run_git_ok(&worktree, &["checkout", "--", "pods.conf"]);
+
+    // Edits to build.rs or build_metadata.rs must mark the worktree dirty.
+    for build_file in ["build.rs", "build_metadata.rs"] {
+        fs::write(worktree.join(build_file), "// modified\n").unwrap();
+        let mut build_dirty = Vec::new();
+        build_metadata::write_version_metadata(&worktree, "0.1.0", &mut build_dirty).unwrap();
+        let build_text = String::from_utf8(build_dirty).unwrap();
+        assert!(
+            build_text.lines().next().unwrap().ends_with(".dev"),
+            "expected .dev suffix after editing {build_file}: {build_text:?}"
+        );
+        run_git_ok(&worktree, &["checkout", "--", build_file]);
+    }
+
+    // Untracked file under src/ must mark dirty even when status.showUntrackedFiles=no.
+    run_git_ok(&worktree, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(worktree.join("src/extra.rs"), "// untracked\n").unwrap();
+    let mut untracked_output = Vec::new();
+    build_metadata::write_version_metadata(&worktree, "0.1.0", &mut untracked_output).unwrap();
+    let untracked_text = String::from_utf8(untracked_output).unwrap();
+    assert!(
+        untracked_text.lines().next().unwrap().ends_with(".dev"),
+        "expected .dev suffix for untracked file despite status.showUntrackedFiles=no: {untracked_text:?}"
+    );
+}
+
+#[test]
+fn write_version_metadata_rejects_control_newlines_in_package_version() {
+    let temp_dir = TempDirGuard::new("bad_version");
+    for bad_version in ["1.0.0\ncargo::warning=injected", "1.0.0\r", "1.0.0\0"] {
+        let mut output = Vec::new();
+        let error =
+            build_metadata::write_version_metadata(&temp_dir.path, bad_version, &mut output)
+                .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(output.is_empty());
+    }
 }

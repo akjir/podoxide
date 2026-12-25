@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use crate::core::log::DebugGuard;
 use crate::error::{ConfigErrorKind, PodError};
+use crate::io::log::DebugGuard;
 use super::{Config, MAX_GROUP_EXPANSION_DEPTH};
 
 #[test]

@@ -36,7 +36,7 @@ fn assert_parse(
         "unexpected action for {arguments:?}"
     );
     assert_eq!(
-        context.mode(),
+        context.action().mode(),
         expected_action.mode(),
         "unexpected mode for {arguments:?}"
     );
@@ -64,7 +64,7 @@ fn default_lifecycle_actions_and_targets() {
     for (keyword, expected_action) in lifecycle_actions {
         let mut context = Context::new();
         parse_args(&mut context, [keyword, "example-app", "@backend"]).unwrap();
-        assert_eq!(context.mode(), Mode::Default);
+        assert_eq!(context.action().mode(), Mode::Default);
         assert_eq!(context.action, ModeAction::Default(expected_action));
         assert_eq!(context.parameters, vec!["example-app", "@backend"]);
         assert!(context.requires_config());
@@ -82,7 +82,7 @@ fn default_lifecycle_actions_and_targets() {
             ],
         )
         .unwrap();
-        assert_eq!(container_context.mode(), Mode::Default);
+        assert_eq!(container_context.action().mode(), Mode::Default);
         assert_eq!(
             container_context.action,
             ModeAction::Default(expected_action)
@@ -120,7 +120,7 @@ fn default_lifecycle_actions_and_targets() {
 
     let mut status_default = Context::new();
     parse_args(&mut status_default, ["status", "--all", "--full"]).unwrap();
-    assert_eq!(status_default.mode(), Mode::Default);
+    assert_eq!(status_default.action().mode(), Mode::Default);
     assert_eq!(
         status_default.action,
         ModeAction::Default(DefaultAction::Status)
@@ -146,7 +146,7 @@ fn default_lifecycle_actions_and_targets() {
     parse_args(&mut empty_invocation, Vec::<String>::new()).unwrap();
     assert_eq!(empty_invocation, Context::new());
     assert_eq!(empty_invocation.flags, Flags::new());
-    assert_eq!(empty_invocation.mode(), Mode::Default);
+    assert_eq!(empty_invocation.action().mode(), Mode::Default);
     assert_eq!(
         empty_invocation.action,
         ModeAction::Default(DefaultAction::Help)

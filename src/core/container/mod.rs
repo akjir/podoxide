@@ -10,15 +10,16 @@ mod volume;
 
 use crate::core::pod::Pod;
 use crate::error::RecipeError;
-pub(crate) use self::lifecycle::create_validated;
-pub use self::lifecycle::{
-    create, create_with, down, down_with, reload, reload_with, remove, remove_with, restart,
-    restart_with, start, start_with, stop, stop_with, up, up_with,
+pub use self::lifecycle::{create, down, reload, remove, restart, start, stop, up};
+pub(crate) use self::lifecycle::{
+    create_validated, create_validated_with_image, remove_validated, start_validated,
+    stop_validated,
 };
-pub use self::update::{pull, pull_with, resolve_image_reference, update, update_with};
-pub(crate) use self::update::{detect_stale_container_image, pull_with_cache, update_with_cache};
+pub(crate) use self::update::{
+    detect_stale_container_image, pull_resolved_with_cache, pull_with_cache, update_with_cache,
+};
 pub use self::validation::resolve_container_name_value;
-pub use self::volume::{format_volume_mount, is_valid_volume_mount};
+pub use self::volume::is_valid_volume_mount;
 
 /// Container specification and runtime arguments from a `container` block in a `.pod` recipe.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -68,15 +69,6 @@ impl Container {
     pub fn validate_create(&self, pod: &Pod) -> Result<(), RecipeError> {
         validation::validate_container_create(self, pod)
     }
-
-    /// Validates this container against a parent `pod` whose [`Pod::validate_create`] has already passed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecipeError`] when container fields, `pod.registry`, or relative volume host directory are invalid.
-    pub(crate) fn validate_create_for_validated_pod(&self, pod: &Pod) -> Result<(), RecipeError> {
-        validation::validate_container_create_for_validated_pod(self, pod)
-    }
 }
 
 /// Host-to-container volume mount specification from a `volume` directive inside a `container` block.
@@ -85,14 +77,6 @@ pub struct VolumeMount {
     pub container_dir: String,
     pub host_dir: String,
     pub options: String,
-}
-
-impl VolumeMount {
-    /// Creates a new [`VolumeMount`] with default settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
 }
 
 #[cfg(test)]

@@ -3,15 +3,14 @@
 
 //! Unit tests for CLI flag scanning, value validation, and action-aware flag checks.
 
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use crate::core::config;
-use crate::core::context::{Context, DefaultAction, Flags, Mode, ModeAction};
+use crate::core::context::{Context, DefaultAction, Mode, ModeAction};
 use crate::error::CliErrorKind;
-use super::{MAX_CLI_ARGS, flags, parse_args};
+use super::{MAX_CLI_ARGS, parse_args};
 
 fn assert_invalid_config_path(invalid_config: &str) {
     let mut equals_context = Context::new();
@@ -159,11 +158,11 @@ fn config_path_edge_cases_and_resolution() {
     );
     assert_eq!(
         config::resolve_config_name(Some(Path::new("../my.multi.ext"))),
-        "my.multi.ext"
+        "pods"
     );
     assert_eq!(
         config::resolve_config_path(Some(Path::new("../my.multi.ext"))),
-        PathBuf::from("../my.multi.ext.conf")
+        PathBuf::from("./pods.conf")
     );
     assert_eq!(
         config::resolve_config_name(Some(Path::new("/etc/pods/my.multi.ext.conf"))),
@@ -245,7 +244,7 @@ fn flags_equals_separated_and_rejections() {
 
     let mut version_action = Context::new();
     parse_args(&mut version_action, ["version"]).unwrap();
-    assert_eq!(version_action.mode(), Mode::Default);
+    assert_eq!(version_action.action().mode(), Mode::Default);
     assert_eq!(
         version_action.action,
         ModeAction::Default(DefaultAction::Version)
@@ -308,11 +307,6 @@ fn flags_equals_separated_and_rejections() {
         let error = parse_args(&mut bad_context, [mode_arg, bad_flag]).unwrap_err();
         assert_eq!(error.kind, CliErrorKind::UnexpectedFlag);
     }
-
-    let fallback_error =
-        flags::apply_flag_value(&mut Flags::new(), "--unknown", Cow::Borrowed("value"))
-            .unwrap_err();
-    assert_eq!(fallback_error.kind, CliErrorKind::UnknownFlag);
 }
 
 #[test]

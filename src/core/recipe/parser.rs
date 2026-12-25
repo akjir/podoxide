@@ -12,6 +12,7 @@ use crate::core::pod::{Pod, PodCommand};
 use crate::error::{PodError, RecipeError, RecipeErrorKind};
 use crate::io::psl::{self, PslBlock, PslDirective, PslDocument, PslStatement};
 use crate::io::system::fs;
+use crate::utilities::option::OptionTarget;
 use crate::utilities::{collection, path, string};
 use super::directives::{
     self, SEEN_COMMAND_CONTAINER, SEEN_COMMAND_DESCRIPTION, SEEN_COMMAND_EXECUTE,
@@ -76,6 +77,41 @@ pub(super) fn validate_load_path(recipe_path: &Path) -> Result<(), PodError> {
     Ok(())
 }
 
+/// Appends a `publish` directive entry to `pod.publish` after verifying entry capacity.
+fn append_publish_directive(
+    pod: &mut Pod,
+    directive: &PslDirective<'_>,
+) -> Result<(), RecipeError> {
+    directives::ensure_entry_capacity(
+        pod.publish.len(),
+        1,
+        directive.line,
+        directive.name,
+        RecipeErrorKind::InvalidPublish,
+    )?;
+    pod.publish
+        .push(directives::parse_publish_directive(directive)?);
+    Ok(())
+}
+
+/// Appends a `volume` directive entry to `container.volumes` after verifying entry capacity.
+fn append_volume_directive(
+    container: &mut Container,
+    directive: &PslDirective<'_>,
+) -> Result<(), RecipeError> {
+    directives::ensure_entry_capacity(
+        container.volumes.len(),
+        1,
+        directive.line,
+        directive.name,
+        RecipeErrorKind::InvalidVolume,
+    )?;
+    container
+        .volumes
+        .push(directives::parse_volume_directive(directive)?);
+    Ok(())
+}
+
 /// Validates and applies a directive inside a `command <name>` sub-block.
 fn apply_command_directive(
     command: &mut PodCommand,
@@ -101,16 +137,7 @@ fn apply_command_directive(
                 kind,
             )?;
         }
-        "execute" => {
-            let execute = directives::parse_unique_text_directive(
-                directive,
-                seen,
-                SEEN_COMMAND_EXECUTE,
-                kind,
-            )?;
-            tokenizer::validate_execute_syntax(&execute, &execute, directive.line)?;
-            command.execute = execute;
-        }
+        "execute" => command.execute = parse_command_execute_directive(directive, seen)?,
         "user" => {
             command.user = Some(directives::parse_unique_token_directive(
                 directive,
@@ -119,13 +146,7 @@ fn apply_command_directive(
                 kind,
             )?);
         }
-        _ => {
-            return Err(RecipeError::with_token(
-                RecipeErrorKind::UnknownDirective,
-                directive.line,
-                directive.name,
-            ));
-        }
+        _ => return Err(unknown_directive_error(directive)),
     }
     Ok(())
 }
@@ -162,7 +183,11 @@ fn apply_container_directive(
             container.image = directives::parse_unique_image_directive(directive, seen)?;
             container.image_line = directive.line;
         }
-        "option" => directives::parse_option_directive(&mut container.options, directive)?,
+        "option" => directives::parse_option_directive(
+            &mut container.options,
+            directive,
+            OptionTarget::Container,
+        )?,
         "registry" => {
             container.registry = directives::parse_unique_registry_directive(
                 directive,
@@ -171,33 +196,15 @@ fn apply_container_directive(
             )?;
         }
         "restart" => {
-            let kind = RecipeErrorKind::InvalidRestartPolicy;
             container.restart = directives::parse_unique_token_directive(
                 directive,
                 seen,
                 SEEN_CONTAINER_RESTART,
-                kind,
+                RecipeErrorKind::InvalidRestartPolicy,
             )?;
         }
-        "volume" => {
-            directives::ensure_entry_capacity(
-                container.volumes.len(),
-                1,
-                directive.line,
-                directive.name,
-                RecipeErrorKind::InvalidVolume,
-            )?;
-            container
-                .volumes
-                .push(directives::parse_volume_directive(directive)?);
-        }
-        _ => {
-            return Err(RecipeError::with_token(
-                RecipeErrorKind::UnknownDirective,
-                directive.line,
-                directive.name,
-            ));
-        }
+        "volume" => append_volume_directive(container, directive)?,
+        _ => return Err(unknown_directive_error(directive)),
     }
     Ok(())
 }
@@ -226,39 +233,24 @@ fn apply_pod_directive(
 ) -> Result<(), RecipeError> {
     match directive.name {
         "description" => {
-            let kind = RecipeErrorKind::InvalidDescription;
             pod.description = directives::parse_unique_text_directive(
                 directive,
                 seen,
                 SEEN_POD_DESCRIPTION,
-                kind,
+                RecipeErrorKind::InvalidDescription,
             )?;
         }
         "name" => pod.name = directives::parse_pod_name_directive(directive, seen)?,
-        "option" => directives::parse_option_directive(&mut pod.options, directive)?,
-        "path" => pod.path = directives::parse_pod_path_directive(directive, seen)?,
-        "publish" => {
-            directives::ensure_entry_capacity(
-                pod.publish.len(),
-                1,
-                directive.line,
-                directive.name,
-                RecipeErrorKind::InvalidPublish,
-            )?;
-            pod.publish
-                .push(directives::parse_publish_directive(directive)?);
+        "option" => {
+            directives::parse_option_directive(&mut pod.options, directive, OptionTarget::Pod)?;
         }
+        "path" => pod.path = directives::parse_pod_path_directive(directive, seen)?,
+        "publish" => append_publish_directive(pod, directive)?,
         "registry" => {
             pod.registry =
                 directives::parse_unique_registry_directive(directive, seen, SEEN_POD_REGISTRY)?;
         }
-        _ => {
-            return Err(RecipeError::with_token(
-                RecipeErrorKind::UnknownDirective,
-                directive.line,
-                directive.name,
-            ));
-        }
+        _ => return Err(unknown_directive_error(directive)),
     }
     Ok(())
 }
@@ -365,14 +357,16 @@ fn parse_command_block(
             RecipeErrorKind::InvalidCommand,
             block.line,
             command_name,
-        ));
+        )
+        .with_arg_index(1));
     }
     if existing_commands.contains_key(command_name) {
         return Err(RecipeError::with_token(
             RecipeErrorKind::DuplicateBlock,
             block.line,
             command_name,
-        ));
+        )
+        .with_arg_index(1));
     }
     directives::ensure_entry_capacity(
         existing_commands.len(),
@@ -391,24 +385,43 @@ fn parse_command_block(
     Ok(command)
 }
 
+/// Parses and validates a unique `execute` directive inside a `command <name>` sub-block.
+fn parse_command_execute_directive(
+    directive: &PslDirective<'_>,
+    seen: &mut u8,
+) -> Result<String, RecipeError> {
+    let execute = directives::parse_unique_text_directive(
+        directive,
+        seen,
+        SEEN_COMMAND_EXECUTE,
+        RecipeErrorKind::InvalidCommand,
+    )?;
+    tokenizer::validate_execute_syntax(&execute, &execute, directive.line)
+        .map_err(|error| error.with_arg_index(1))?;
+    Ok(execute)
+}
+
 /// Parses and validates a `container [<id>] { ... }` block.
 fn parse_container_block(block: &PslBlock<'_>) -> Result<Container, RecipeError> {
-    let raw_name = directives::parse_container_name_arg(block)?;
+    let normalized_name = directives::parse_container_name_arg(block)?;
     if block.statements.is_empty() {
-        let token = if raw_name.is_empty() {
-            block.name
-        } else {
-            raw_name.as_str()
-        };
+        if normalized_name.is_empty() {
+            return Err(RecipeError::with_token(
+                RecipeErrorKind::EmptyContainerBlock,
+                block.line,
+                block.name,
+            ));
+        }
         return Err(RecipeError::with_token(
             RecipeErrorKind::EmptyContainerBlock,
             block.line,
-            token,
-        ));
+            &normalized_name,
+        )
+        .with_arg_index(1));
     }
     let mut container = Container::new();
     container.line = block.line;
-    container.name = raw_name;
+    container.name = normalized_name;
     let mut seen = 0_u8;
     for statement in &block.statements {
         apply_container_statement(&mut container, statement, &mut seen)?;
@@ -420,11 +433,10 @@ fn parse_container_block(block: &PslBlock<'_>) -> Result<Container, RecipeError>
 fn parse_pod_block(pod: &mut Pod, block: &PslBlock<'_>) -> Result<(), RecipeError> {
     let pod_id = directives::parse_pod_id_arg(block)?;
     if block.statements.is_empty() {
-        return Err(RecipeError::with_token(
-            RecipeErrorKind::EmptyPodBlock,
-            block.line,
-            &pod_id,
-        ));
+        return Err(
+            RecipeError::with_token(RecipeErrorKind::EmptyPodBlock, block.line, &pod_id)
+                .with_arg_index(1),
+        );
     }
     pod.id = pod_id;
     pod.line = block.line;
@@ -433,6 +445,16 @@ fn parse_pod_block(pod: &mut Pod, block: &PslBlock<'_>) -> Result<(), RecipeErro
         apply_pod_statement(pod, statement, &mut seen)?;
     }
     Ok(())
+}
+
+/// Constructs an [`RecipeErrorKind::UnknownDirective`] error for `directive`.
+#[must_use]
+fn unknown_directive_error(directive: &PslDirective<'_>) -> RecipeError {
+    RecipeError::with_token(
+        RecipeErrorKind::UnknownDirective,
+        directive.line,
+        directive.name,
+    )
 }
 
 /// Validates that `recipes_dir` and `recipe_name` are safe before constructing the `.pod` file path.

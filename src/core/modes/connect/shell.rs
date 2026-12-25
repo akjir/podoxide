@@ -3,7 +3,7 @@
 
 //! Handler for `pods connect [shell] <target>`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::context::Context;
 use crate::core::modes::targets;
@@ -36,7 +36,7 @@ const DEFAULT_CONTAINER_INDEX: &str = "1";
 ///      `.pod` file (unreferenced `.pod` files on disk never hijack direct container names).
 ///    - If `<recipe>` is not registered and a `/<container>` suffix was given: return
 ///      [`ConfigErrorKind::RecipeNotFound`].
-/// 3. When `context.config.simulate` is `false`, verify via `podman` that the resolved
+/// 3. When `context.is_simulated()` is `false`, verify via `podman` that the resolved
 ///    container is running, distinguishing stopped unmanaged containers
 ///    ([`CliErrorKind::ContainerNotRunning`]) from nonexistent ones
 ///    ([`CliErrorKind::TargetNotFound`]).
@@ -47,10 +47,12 @@ const DEFAULT_CONTAINER_INDEX: &str = "1";
 ///
 /// Returns [`PodError`] if the recipe or container cannot be resolved, the target container
 /// is not running or does not exist, or the interactive `podman exec` process fails.
-pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    execute_with(context, podman::container_state, &mut stdout, &mut stderr)
+pub fn handle<W: Write, E: Write>(
+    context: &Context,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
+    execute_with(context, podman::container_state, stdout, stderr)
 }
 
 /// Resolves the target container from `context`, checks runtime status via `query_state`, and runs `podman exec -it`.
@@ -75,11 +77,12 @@ where
     let is_registered_recipe = context.config.has_recipe(recipe_name);
     let container_name =
         resolve_target_container(context, recipe_name, container_spec, is_registered_recipe)?;
+    let simulate = context.is_simulated();
     verify_running_container(
         &container_name,
         target,
         is_registered_recipe,
-        context.config.simulate,
+        simulate,
         query_state,
     )?;
     podman::exec_container(
@@ -90,7 +93,7 @@ where
             user: None,
         },
         CONNECT_PREFIX,
-        context.config.simulate,
+        simulate,
         stdout,
         stderr,
     )
@@ -104,15 +107,7 @@ where
 /// [`CliErrorKind::TooManyArguments`] when extra parameters are present, or
 /// [`CliErrorKind::InvalidTarget`] when the target text is empty or contains control characters.
 fn extract_target_parameter(context: &Context) -> Result<&str, PodError> {
-    let Some(target) = context.parameters.first() else {
-        return Err(PodError::from(CliError::new(CliErrorKind::MissingTarget)));
-    };
-    if let Some(extra) = context.parameters.get(1) {
-        return Err(PodError::from(CliError::with_argument(
-            CliErrorKind::TooManyArguments,
-            extra,
-        )));
-    }
+    let target = targets::require_single_parameter(context)?;
     if !string::is_valid_text(target) {
         return Err(PodError::from(CliError::with_argument(
             CliErrorKind::InvalidTarget,
@@ -213,21 +208,21 @@ where
         return Ok(());
     }
     match query_state(container_name) {
-        ContainerState::Running => Ok(()),
         ContainerState::NotFound | ContainerState::NotRunning if is_registered_recipe => {
             Err(PodError::from(RecipeError::without_line(
                 RecipeErrorKind::ContainerNotRunning,
                 container_name,
             )))
         }
-        ContainerState::NotRunning => Err(PodError::from(CliError::with_argument(
-            CliErrorKind::ContainerNotRunning,
-            target,
-        ))),
         ContainerState::NotFound => Err(PodError::from(CliError::with_argument(
             CliErrorKind::TargetNotFound,
             target,
         ))),
+        ContainerState::NotRunning => Err(PodError::from(CliError::with_argument(
+            CliErrorKind::ContainerNotRunning,
+            target,
+        ))),
+        ContainerState::Running => Ok(()),
     }
 }
 

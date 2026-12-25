@@ -3,11 +3,15 @@
 
 //! Command-line formatting, byte size formatting, human-readable size parsing, and table column alignment helpers.
 
-use std::borrow::Cow;
 use std::iter;
 
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::string;
+
+/// Default target column for status alignment in formatted output lines.
+pub const DEFAULT_TARGET_COLUMN: usize = 44;
+/// Maximum byte length bound for formatted command and status alignment lines.
+pub const MAX_FORMATTED_LINE_BYTES: usize = 4096;
 
 const BYTES_PER_GB: u64 = 1_000_000_000;
 const BYTES_PER_GIB: u64 = 1_073_741_824;
@@ -19,12 +23,25 @@ const BYTES_PER_PB: u64 = 1_000_000_000_000_000;
 const BYTES_PER_PIB: u64 = 1_125_899_906_842_624;
 const BYTES_PER_TB: u64 = 1_000_000_000_000;
 const BYTES_PER_TIB: u64 = 1_099_511_627_776;
-/// Default target column for status alignment in formatted output lines.
-pub const DEFAULT_TARGET_COLUMN: usize = 44;
 const ESTIMATED_ARG_BYTES: usize = 12;
-/// Maximum byte length bound for formatted command and status alignment lines.
-pub const MAX_FORMATTED_LINE_BYTES: usize = 4096;
+const MAX_FRACTIONAL_DIGITS: usize = 18;
 const MAX_SIZE_STRING_BYTES: usize = 64;
+const PARSE_UNITS: &[(&str, u64)] = &[
+    ("", 1),
+    ("b", 1),
+    ("byte", 1),
+    ("bytes", 1),
+    ("kb", BYTES_PER_KB),
+    ("kib", BYTES_PER_KIB),
+    ("mb", BYTES_PER_MB),
+    ("mib", BYTES_PER_MIB),
+    ("gb", BYTES_PER_GB),
+    ("gib", BYTES_PER_GIB),
+    ("tb", BYTES_PER_TB),
+    ("tib", BYTES_PER_TIB),
+    ("pb", BYTES_PER_PB),
+    ("pib", BYTES_PER_PIB),
+];
 const QUOTED_ITEM_BYTES_ESTIMATE: usize = 16;
 const SIZE_UNITS: &[(u64, &str)] = &[
     (BYTES_PER_KB, "kB"),
@@ -44,8 +61,8 @@ pub fn format_bytes(bytes: u64) -> String {
         let tenths = ((bytes as f64 / scale as f64) * 10.0).round() as u64;
         if tenths < 10_000 || scale == BYTES_PER_PB {
             let whole = tenths / 10;
-            let frac = tenths % 10;
-            return format!("{whole}.{frac} {label}");
+            let fraction = tenths % 10;
+            return format!("{whole}.{fraction} {label}");
         }
     }
     format!("{bytes} B")
@@ -54,17 +71,16 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Formats `program` and `arguments` into a single shell-escaped command string.
 #[must_use]
 pub fn format_command<S: AsRef<str>>(program: &str, arguments: &[S]) -> String {
-    let escaped_program = escape_shell_program(program);
     let capacity = arguments
         .len()
         .saturating_mul(ESTIMATED_ARG_BYTES)
-        .saturating_add(escaped_program.len())
+        .saturating_add(program.len().saturating_add(2))
         .min(MAX_FORMATTED_LINE_BYTES);
     let mut formatted = String::with_capacity(capacity);
-    formatted.push_str(&escaped_program);
+    push_escaped_shell_program(&mut formatted, program);
     for argument in arguments {
         formatted.push(' ');
-        formatted.push_str(&string::escape_shell(argument.as_ref()));
+        string::push_escaped_shell(&mut formatted, argument.as_ref());
     }
     formatted
 }
@@ -76,32 +92,41 @@ pub fn format_index_prefix(index: usize, total_count: usize) -> String {
     format!("{index:>width$})")
 }
 
-/// Formats `line` by padding it with ASCII spaces up to `target_column` (minimum 1 space) and appending `status`.
+/// Formats `line` padded up to `target_column` (minimum 1 space) and appends `status`, reserving space within `MAX_FORMATTED_LINE_BYTES` so `status` is never truncated off.
 #[must_use]
 pub fn format_line(line: &str, status: &str, target_column: usize) -> String {
-    let visible = line.chars().count();
-    let clamped_target = target_column.min(MAX_FORMATTED_LINE_BYTES);
-    let pad = clamped_target.saturating_sub(visible).max(1);
-    let capacity = line
+    let reserved = status.len().saturating_add(1);
+    let max_left_bytes = MAX_FORMATTED_LINE_BYTES.saturating_sub(reserved);
+    let clamped_left = string::clamp_utf8_prefix(line, max_left_bytes);
+    let visible = clamped_left.chars().count();
+    let max_padding = max_left_bytes
+        .saturating_sub(clamped_left.len())
+        .saturating_add(1);
+    let desired_padding = target_column
+        .min(MAX_FORMATTED_LINE_BYTES)
+        .saturating_sub(visible)
+        .max(1);
+    let padding = desired_padding.min(max_padding.max(1));
+    let capacity = clamped_left
         .len()
-        .saturating_add(pad)
+        .saturating_add(padding)
         .saturating_add(status.len())
         .min(MAX_FORMATTED_LINE_BYTES);
     let mut formatted = String::with_capacity(capacity);
-    formatted.push_str(line);
-    formatted.extend(iter::repeat_n(' ', pad));
+    formatted.push_str(clamped_left);
+    formatted.extend(iter::repeat_n(' ', padding));
     formatted.push_str(status);
     formatted
 }
 
 /// Formats a slice of items as `'item1', 'item2' and 'itemN'`.
 #[must_use]
-pub fn format_quoted_conjunction(items: &[&str]) -> String {
+pub fn format_quoted_conjunction<S: AsRef<str>>(items: &[S]) -> String {
     let Some((last, prefix)) = items.split_last() else {
         return String::new();
     };
     if prefix.is_empty() {
-        return format!("'{last}'");
+        return format!("'{}'", last.as_ref());
     }
     let capacity = collection::bounded_capacity(
         items.len().saturating_mul(QUOTED_ITEM_BYTES_ESTIMATE),
@@ -113,22 +138,23 @@ pub fn format_quoted_conjunction(items: &[&str]) -> String {
             output.push_str(", ");
         }
         output.push('\'');
-        output.push_str(item);
+        output.push_str(item.as_ref());
         output.push('\'');
     }
     output.push_str(" and '");
-    output.push_str(last);
+    output.push_str(last.as_ref());
     output.push('\'');
     output
 }
 
 /// Formats the remediation hint message for one or more recipes that failed inspection.
 #[must_use]
-pub fn format_recipe_error_hint(invalid_recipes: &[&str]) -> String {
+pub fn format_recipe_error_hint<S: AsRef<str>>(invalid_recipes: &[S]) -> String {
     match invalid_recipes {
         [] => String::new(),
         [single] => {
-            format!("Recipe '{single}' has errors! Run 'pods recipe inspect {single}' for details.")
+            let name = single.as_ref();
+            format!("Recipe '{name}' has errors! Run 'pods recipe inspect {name}' for details.")
         }
         many => {
             let joined = format_quoted_conjunction(many);
@@ -150,7 +176,7 @@ pub fn format_version_header(
     }
 }
 
-/// Parses a human-readable decimal or IEC size string (for example, `"1.5 MB"` or `"10 KiB"`) into a byte count.
+/// Parses a human-readable decimal or IEC size string (for example, `"1.5 MB"` or `"10 KiB"`) into an exact `u64` byte count, returning `0` on invalid input or `u64` overflow.
 #[must_use]
 pub fn parse_size_to_bytes(size_str: &str) -> u64 {
     let trimmed = size_str.trim();
@@ -161,71 +187,96 @@ pub fn parse_size_to_bytes(size_str: &str) -> u64 {
         .find(|character: char| !character.is_ascii_digit() && character != '.')
         .unwrap_or(trimmed.len());
     let (number_part, remainder) = trimmed.split_at(numeric_end);
-    if number_part.is_empty() {
-        return 0;
-    }
-    let Ok(number) = number_part.parse::<f64>() else {
+    let Some((whole_part, fractional_part)) = split_decimal_number(number_part) else {
         return 0;
     };
     let Some(multiplier) = unit_multiplier(remainder.trim_start()) else {
         return 0;
     };
-    let scaled = (number * multiplier).round();
-    if !scaled.is_finite() || scaled < 0.0 {
-        return 0;
-    }
-    scaled as u64
+    scale_fixed_point_bytes(whole_part, fractional_part, multiplier).unwrap_or(0)
 }
 
-/// Shell-escapes `program` in command word position, quoting `=` so POSIX shells do not parse it as an environment assignment.
+/// Parses up to [`MAX_FRACTIONAL_DIGITS`] fractional decimal digits into `(numerator, 10^digits)`.
 #[must_use]
-fn escape_shell_program(program: &str) -> Cow<'_, str> {
-    let escaped = string::escape_shell(program);
-    if matches!(escaped, Cow::Borrowed(_)) && program.contains('=') {
-        return Cow::Owned(format!("'{program}'"));
+fn parse_fractional_digits(fractional_part: &str) -> Option<(u128, u128)> {
+    let mut numerator = 0_u128;
+    let mut divisor = 1_u128;
+    for &byte in fractional_part
+        .as_bytes()
+        .iter()
+        .take(MAX_FRACTIONAL_DIGITS)
+    {
+        let digit = u128::from(byte.checked_sub(b'0')?);
+        numerator = numerator.checked_mul(10)?.checked_add(digit)?;
+        divisor = divisor.checked_mul(10)?;
     }
-    escaped
+    Some((numerator, divisor))
+}
+
+/// Appends shell-escaped `program` in command word position, quoting `=` so POSIX shells do not parse it as an environment assignment.
+fn push_escaped_shell_program(output: &mut String, program: &str) {
+    if !program.is_empty()
+        && program.contains('=')
+        && program.bytes().all(string::is_safe_shell_byte)
+    {
+        output.push('\'');
+        output.push_str(program);
+        output.push('\'');
+        return;
+    }
+    string::push_escaped_shell(output, program);
+}
+
+/// Computes `round((whole + fractional) * multiplier)` using exact checked `u128` fixed-point arithmetic.
+#[must_use]
+fn scale_fixed_point_bytes(
+    whole_part: &str,
+    fractional_part: &str,
+    multiplier: u64,
+) -> Option<u64> {
+    let scale = u128::from(multiplier);
+    let whole: u128 = if whole_part.is_empty() {
+        0
+    } else {
+        whole_part.parse::<u128>().ok()?
+    };
+    let whole_bytes = whole.checked_mul(scale)?;
+    let (fraction_value, divisor) = parse_fractional_digits(fractional_part)?;
+    let scaled_fraction = fraction_value.checked_mul(scale)?;
+    let half_divisor = divisor / 2;
+    let rounded_fraction = scaled_fraction.checked_add(half_divisor)? / divisor;
+    let total = whole_bytes.checked_add(rounded_fraction)?;
+    u64::try_from(total).ok()
+}
+
+/// Splits a validated unsigned decimal literal into `(whole_digits, fractional_digits)`.
+#[must_use]
+fn split_decimal_number(number_part: &str) -> Option<(&str, &str)> {
+    if number_part.is_empty() {
+        return None;
+    }
+    let (whole, fractional) = match number_part.split_once('.') {
+        Some((whole, fractional)) => {
+            if fractional.contains('.') {
+                return None;
+            }
+            (whole, fractional)
+        }
+        None => (number_part, ""),
+    };
+    if whole.is_empty() && fractional.is_empty() {
+        return None;
+    }
+    Some((whole, fractional))
 }
 
 /// Resolves the exact byte multiplier for a decimal (`B`, `kB`, `MB`, `GB`, `TB`, `PB`) or IEC (`KiB`..`PiB`) unit suffix.
 #[must_use]
-fn unit_multiplier(unit: &str) -> Option<f64> {
-    if unit.is_empty()
-        || unit.eq_ignore_ascii_case("b")
-        || unit.eq_ignore_ascii_case("byte")
-        || unit.eq_ignore_ascii_case("bytes")
-    {
-        return Some(1.0);
-    }
-    if unit.eq_ignore_ascii_case("kb") {
-        return Some(BYTES_PER_KB as f64);
-    }
-    if unit.eq_ignore_ascii_case("kib") {
-        return Some(BYTES_PER_KIB as f64);
-    }
-    if unit.eq_ignore_ascii_case("mb") {
-        return Some(BYTES_PER_MB as f64);
-    }
-    if unit.eq_ignore_ascii_case("mib") {
-        return Some(BYTES_PER_MIB as f64);
-    }
-    if unit.eq_ignore_ascii_case("gb") {
-        return Some(BYTES_PER_GB as f64);
-    }
-    if unit.eq_ignore_ascii_case("gib") {
-        return Some(BYTES_PER_GIB as f64);
-    }
-    if unit.eq_ignore_ascii_case("tb") {
-        return Some(BYTES_PER_TB as f64);
-    }
-    if unit.eq_ignore_ascii_case("tib") {
-        return Some(BYTES_PER_TIB as f64);
-    }
-    if unit.eq_ignore_ascii_case("pb") {
-        return Some(BYTES_PER_PB as f64);
-    }
-    if unit.eq_ignore_ascii_case("pib") {
-        return Some(BYTES_PER_PIB as f64);
+fn unit_multiplier(unit: &str) -> Option<u64> {
+    for &(label, multiplier) in PARSE_UNITS {
+        if unit.eq_ignore_ascii_case(label) {
+            return Some(multiplier);
+        }
     }
     None
 }
@@ -283,6 +334,8 @@ mod tests {
             "10 meters",
             "10 MB extra",
             "10 M2",
+            "18446744073709551616 B",
+            "20000 PB",
             &"9".repeat(MAX_SIZE_STRING_BYTES + 1),
         ] {
             assert_eq!(
@@ -291,6 +344,7 @@ mod tests {
                 "expected 0 for {invalid:?}"
             );
         }
+        assert_eq!(parse_size_to_bytes("18446744073709551615 B"), u64::MAX);
     }
 
     #[test]
@@ -330,12 +384,19 @@ mod tests {
         assert_eq!(format_line("  • group", "[OK]", 12), "  • group   [OK]");
 
         let clamped = format_line("x", "[OK]", usize::MAX);
-        assert_eq!(clamped.chars().count(), MAX_FORMATTED_LINE_BYTES + 4);
+        assert_eq!(clamped.len(), MAX_FORMATTED_LINE_BYTES);
+        assert!(clamped.ends_with(" [OK]"));
+
+        let oversized_left = "x".repeat(MAX_FORMATTED_LINE_BYTES + 500);
+        let preserved_badge = format_line(&oversized_left, "[ERROR]", DEFAULT_TARGET_COLUMN);
+        assert_eq!(preserved_badge.len(), MAX_FORMATTED_LINE_BYTES);
+        assert!(preserved_badge.ends_with(" [ERROR]"));
     }
 
     #[test]
     fn format_quoted_conjunction_and_recipe_error_hint_handle_empty_single_and_multiple_items() {
-        assert_eq!(format_quoted_conjunction(&[]), "");
+        let empty: &[&str] = &[];
+        assert_eq!(format_quoted_conjunction(empty), "");
         assert_eq!(format_quoted_conjunction(&["only"]), "'only'");
         assert_eq!(
             format_quoted_conjunction(&["first", "second"]),
@@ -346,7 +407,7 @@ mod tests {
             "'first', 'second' and 'third'"
         );
 
-        assert_eq!(format_recipe_error_hint(&[]), "");
+        assert_eq!(format_recipe_error_hint(empty), "");
         assert_eq!(
             format_recipe_error_hint(&["nginx"]),
             "Recipe 'nginx' has errors! Run 'pods recipe inspect nginx' for details."

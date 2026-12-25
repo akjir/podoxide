@@ -3,12 +3,13 @@
 
 //! Container field validation, image/registry token validation, and container name resolution.
 
+use std::borrow::Cow;
 use std::net::Ipv6Addr;
 
 use crate::core::pod::Pod;
-use crate::core::recipe::validation as recipe_validation;
 use crate::error::{RecipeError, RecipeErrorKind};
-use crate::utilities::{collection, path, string};
+use crate::utilities::option::{self, OptionTarget};
+use crate::utilities::{path, string};
 use super::{Container, VolumeMount, volume};
 
 /// Resolves a raw container name (`""`, `"*suffix"`, or `"name"`) against `pod_id` and 1-based `index`.
@@ -111,9 +112,18 @@ pub(crate) fn is_valid_registry_value(value: &str) -> bool {
     }
 }
 
+/// Resolves the fully qualified `<registry>/<image>` reference for `container` inside `pod`.
+#[must_use]
+pub(crate) fn resolve_image_reference<'a>(container: &'a Container, pod: &'a Pod) -> Cow<'a, str> {
+    let registry = effective_registry(container, pod);
+    if registry.is_empty() {
+        return Cow::Borrowed(container.image.as_str());
+    }
+    Cow::Owned(format!("{registry}/{}", container.image))
+}
+
 /// Validates that all fields of `container` are well-formed.
 pub(crate) fn validate_container(container: &Container) -> Result<(), RecipeError> {
-    let label = container_label(&container.name);
     if !container.name.is_empty() && !string::is_valid_pod_or_container_name(&container.name) {
         return Err(RecipeError::at_line_or_none(
             RecipeErrorKind::InvalidContainerName,
@@ -121,50 +131,36 @@ pub(crate) fn validate_container(container: &Container) -> Result<(), RecipeErro
             &container.name,
         ));
     }
-    validate_container_image(&container.image, container.line, label)?;
-    validate_optional_registry(&container.registry, container.line)?;
-    validate_optional_token(
-        &container.restart,
-        RecipeErrorKind::InvalidRestartPolicy,
-        container.line,
-    )?;
-    validate_option_entries(&container.options, container.line)?;
-    validate_text_entries(
-        &container.commands,
-        RecipeErrorKind::InvalidCommand,
-        container.line,
-    )?;
-    validate_volume_mounts(&container.volumes, container.line, label)
+    validate_container_fields(container)
 }
 
-/// Validates that `container` and `pod` satisfy all preconditions for `podman create`.
+/// Validates that `container` and `pod` satisfy all preconditions for `podman create` without allocating on success.
 pub(crate) fn validate_container_create(
     container: &Container,
     pod: &Pod,
 ) -> Result<(), RecipeError> {
     validate_container_name(container)?;
     pod.validate_create()?;
-    validate_container_create_for_validated_pod(container, pod)
+    validate_optional_registry(&pod.registry, pod.line)?;
+    validate_container_create_fields(container, pod)
 }
 
-/// Validates `container`, `pod.registry`, and relative volume base paths assuming `pod.validate_create()` already succeeded.
+/// Validates `container` and relative volume base paths assuming `pod.validate_create()` and `pod.registry` already succeeded.
 pub(crate) fn validate_container_create_for_validated_pod(
     container: &Container,
     pod: &Pod,
 ) -> Result<(), RecipeError> {
     validate_container_name(container)?;
-    validate_optional_registry(&pod.registry, pod.line)?;
-    validate_container(container)?;
-    validate_resolved_image(container, pod)?;
-    if volume::has_relative_host_volume(&container.volumes) && !path::is_valid_directory(&pod.path)
-    {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidVolume,
-            container.line,
-            container_label(&container.name),
-        ));
-    }
-    Ok(())
+    validate_container_create_fields(container, pod)
+}
+
+/// Validates `container` and `pod` for `podman create` once and returns the resolved `<registry>/<image>` reference.
+pub(crate) fn validate_container_create_with_image<'a>(
+    container: &'a Container,
+    pod: &'a Pod,
+) -> Result<Cow<'a, str>, RecipeError> {
+    validate_container_create(container, pod)?;
+    Ok(resolve_image_reference(container, pod))
 }
 
 /// Validates that `container.name` is a valid non-empty Podman container name.
@@ -179,6 +175,29 @@ pub(crate) fn validate_container_name(container: &Container) -> Result<(), Recip
     Ok(())
 }
 
+/// Validates `container` and `pod.registry` once for `podman pull` and returns the resolved `<registry>/<image>` reference.
+pub(crate) fn validate_container_pull<'a>(
+    container: &'a Container,
+    pod: &'a Pod,
+) -> Result<Cow<'a, str>, RecipeError> {
+    validate_container_name(container)?;
+    validate_container_fields(container)?;
+    validate_optional_registry(&pod.registry, pod.line)?;
+    validate_resolved_image(container, pod)?;
+    Ok(resolve_image_reference(container, pod))
+}
+
+/// Validates `container` for `podman pull` assuming `pod.registry` already succeeded and returns the resolved `<registry>/<image>` reference.
+pub(crate) fn validate_container_pull_for_validated_pod<'a>(
+    container: &'a Container,
+    pod: &'a Pod,
+) -> Result<Cow<'a, str>, RecipeError> {
+    validate_container_name(container)?;
+    validate_container_fields(container)?;
+    validate_resolved_image(container, pod)?;
+    Ok(resolve_image_reference(container, pod))
+}
+
 /// Validates that `value` (when non-empty) is a valid registry hostname without schemes or trailing `/`.
 pub(crate) fn validate_optional_registry(value: &str, line: usize) -> Result<(), RecipeError> {
     if !value.is_empty() && !is_valid_registry_value(value) {
@@ -191,23 +210,23 @@ pub(crate) fn validate_optional_registry(value: &str, line: usize) -> Result<(),
     Ok(())
 }
 
-/// Validates that the resolved `<registry>/<image>` reference for `container` inside `pod` satisfies [`is_valid_image_value`].
+/// Validates that the effective registry and `container.image` combine into a valid OCI image reference without heap allocation on success.
 pub(crate) fn validate_resolved_image(container: &Container, pod: &Pod) -> Result<(), RecipeError> {
-    let resolved = super::resolve_image_reference(container, pod);
-    if !is_valid_image_value(&resolved) {
-        let line = if container.image_line > 0 {
-            container.image_line
-        } else {
-            container.line
-        };
-        let mut error =
-            RecipeError::at_line_or_none(RecipeErrorKind::InvalidImage, line, &resolved);
-        if container.image_line > 0 {
-            error = error.with_arg_index(1);
-        }
-        return Err(error);
+    let registry = effective_registry(container, pod);
+    if is_compatible_registry_and_image(registry, &container.image) {
+        return Ok(());
     }
-    Ok(())
+    let resolved = resolve_image_reference(container, pod);
+    let line = if container.image_line > 0 {
+        container.image_line
+    } else {
+        container.line
+    };
+    let mut error = RecipeError::at_line_or_none(RecipeErrorKind::InvalidImage, line, &resolved);
+    if container.image_line > 0 {
+        error = error.with_arg_index(1);
+    }
+    Err(error)
 }
 
 /// Returns `name` when non-empty, or `"container"` as a fallback error token.
@@ -215,6 +234,32 @@ pub(crate) fn validate_resolved_image(container: &Container, pod: &Pod) -> Resul
 #[must_use]
 pub(super) const fn container_label(name: &str) -> &str {
     if name.is_empty() { "container" } else { name }
+}
+
+/// Returns the active registry string (`container.registry` when set, otherwise `pod.registry`).
+#[inline]
+#[must_use]
+fn effective_registry<'a>(container: &'a Container, pod: &'a Pod) -> &'a str {
+    if container.registry.is_empty() {
+        pod.registry.as_str()
+    } else {
+        container.registry.as_str()
+    }
+}
+
+/// Evaluates in zero allocations whether an already-validated `registry` and `image` combine into a valid OCI image reference.
+#[must_use]
+fn is_compatible_registry_and_image(registry: &str, image: &str) -> bool {
+    if registry.is_empty() {
+        return true;
+    }
+    let without_digest = image
+        .split_once('@')
+        .map_or(image, |(name_part, _)| name_part);
+    match without_digest.split_once('/') {
+        Some((first_segment, _)) => !first_segment.contains([':', '[', ']']),
+        None => true,
+    }
 }
 
 /// Evaluates whether `algorithm` is a non-empty digest algorithm identifier (such as `sha256`).
@@ -292,7 +337,7 @@ fn is_valid_ipv6_registry_host(after_open_bracket: &str) -> bool {
     }
     remainder
         .strip_prefix(':')
-        .and_then(recipe_validation::parse_valid_port)
+        .and_then(string::parse_valid_port)
         .is_some()
 }
 
@@ -309,7 +354,7 @@ fn is_valid_registry_host(host_segment: &str) -> bool {
         Some((host, port)) => {
             is_valid_repo_segment(host)
                 && !host.starts_with('-')
-                && recipe_validation::parse_valid_port(port).is_some()
+                && string::parse_valid_port(port).is_some()
         }
         None => is_valid_repo_segment(host_segment) && !host_segment.starts_with('-'),
     }
@@ -322,6 +367,40 @@ fn is_valid_repo_segment(segment: &str) -> bool {
         && segment != "."
         && segment != ".."
         && !segment.contains([':', '@', '[', ']'])
+}
+
+/// Validates non-name fields, resolved image reference, and relative volume host directory assuming `container.name`, `pod.validate_create()`, and `pod.registry` already succeeded.
+fn validate_container_create_fields(container: &Container, pod: &Pod) -> Result<(), RecipeError> {
+    validate_container_fields(container)?;
+    validate_resolved_image(container, pod)?;
+    if volume::has_relative_host_volume(&container.volumes) && !path::is_valid_directory(&pod.path)
+    {
+        return Err(RecipeError::at_line_or_none(
+            RecipeErrorKind::InvalidVolume,
+            container.line,
+            container_label(&container.name),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `container` fields other than `name` (`image`, `registry`, `restart`, `options`, `commands`, `volumes`).
+fn validate_container_fields(container: &Container) -> Result<(), RecipeError> {
+    let label = container_label(&container.name);
+    validate_container_image(&container.image, container.line, label)?;
+    validate_optional_registry(&container.registry, container.line)?;
+    validate_optional_token(
+        &container.restart,
+        RecipeErrorKind::InvalidRestartPolicy,
+        container.line,
+    )?;
+    validate_option_entries(&container.options, container.line)?;
+    validate_text_entries(
+        &container.commands,
+        RecipeErrorKind::InvalidCommand,
+        container.line,
+    )?;
+    validate_volume_mounts(&container.volumes, container.line, label)
 }
 
 /// Validates that `image` is non-empty and satisfies [`is_valid_image_value`].
@@ -343,16 +422,16 @@ fn validate_container_image(image: &str, line: usize, label: &str) -> Result<(),
     Ok(())
 }
 
-/// Validates that every entry in `options` satisfies [`collection::is_valid_option_value`].
+/// Validates that `options` forms a structurally valid container option sequence without Podoxide-managed flag overrides.
 fn validate_option_entries(options: &[String], line: usize) -> Result<(), RecipeError> {
-    for option in options {
-        if !collection::is_valid_option_value(option) {
-            return Err(RecipeError::at_line_or_none(
-                RecipeErrorKind::InvalidOption,
-                line,
-                option,
-            ));
-        }
+    if let Some(invalid_index) = option::find_invalid_option_index(options, OptionTarget::Container)
+        && let Some(option) = options.get(invalid_index)
+    {
+        return Err(RecipeError::at_line_or_none(
+            RecipeErrorKind::InvalidOption,
+            line,
+            option,
+        ));
     }
     Ok(())
 }

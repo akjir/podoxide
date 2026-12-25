@@ -3,37 +3,65 @@
 
 //! Structured output and diagnostic logging for Podoxide.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+#[cfg(test)]
+use std::marker::PhantomData;
 
 use crate::error::PodError;
 use crate::utilities::string;
 
 /// Maximum payload bytes written per diagnostic or output line.
 pub const MAX_LOG_MESSAGE_BYTES: usize = 4096;
+
+/// Initial capacity reserved for scratch line-formatting buffers.
+const INITIAL_LINE_BUFFER_CAPACITY: usize = 128;
 /// Minimum digit width used for 1-based line numbers in [`write_numbered_lines`].
 const MIN_LINE_NUMBER_WIDTH: usize = 3;
 
 thread_local! {
+    /// Thread-local capture buffer silencing `log::debug` stderr output while a `DebugGuard` is active in tests.
+    #[cfg(test)]
+    static DEBUG_CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     /// Thread-local flag controlling whether `DEBUG:` messages are emitted.
     static DEBUG_ENABLED: Cell<bool> = const { Cell::new(false) };
+    /// Thread-local reusable line-formatting scratch buffer bounded by [`MAX_LOG_MESSAGE_BYTES`].
+    static LINE_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// RAII guard restoring the thread-local debug logging state when dropped in tests.
+/// RAII guard restoring the thread-local debug logging state and capturing `log::debug` output when dropped in tests.
 #[cfg(test)]
 pub(crate) struct DebugGuard {
+    _not_send: PhantomData<*const ()>,
     previous: bool,
+    previous_capture: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
 impl DebugGuard {
-    /// Sets the thread-local debug state to `enabled` and returns a guard restoring the prior state on drop.
+    /// Sets the thread-local debug state to `enabled` and captures `log::debug` output until dropped.
     #[must_use]
     pub(crate) fn new(enabled: bool) -> Self {
         let previous = is_debug_enabled();
         set_debug_enabled(enabled);
-        Self { previous }
+        let previous_capture = DEBUG_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self {
+            _not_send: PhantomData,
+            previous,
+            previous_capture,
+        }
+    }
+
+    /// Returns the UTF-8 `log::debug` output captured since this guard was created.
+    #[must_use]
+    pub(crate) fn captured_output(&self) -> String {
+        DEBUG_CAPTURE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|bytes| String::from_utf8(bytes.clone()).unwrap_or_default())
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -41,19 +69,23 @@ impl DebugGuard {
 impl Drop for DebugGuard {
     fn drop(&mut self) {
         set_debug_enabled(self.previous);
+        let previous_capture = self.previous_capture.take();
+        DEBUG_CAPTURE.with(|cell| {
+            *cell.borrow_mut() = previous_capture;
+        });
     }
 }
 
 /// Writes a debug diagnostic message (`DEBUG: <message>`) to standard error when debug mode is enabled.
 pub fn debug(message: &str) {
-    if is_debug_enabled() {
-        write_line(&mut io::stderr().lock(), "DEBUG: ", message);
+    if !is_debug_enabled() {
+        return;
     }
-}
-
-/// Writes an informational diagnostic message (`INFO: <message>`) to standard error.
-pub fn info(message: &str) {
-    write_info(&mut io::stderr().lock(), message);
+    #[cfg(test)]
+    if capture_debug_message(message) {
+        return;
+    }
+    let _ = write_line(&mut io::stderr().lock(), "DEBUG: ", message);
 }
 
 /// Returns `true` when verbose debug logging is enabled.
@@ -61,11 +93,6 @@ pub fn info(message: &str) {
 #[must_use]
 pub fn is_debug_enabled() -> bool {
     DEBUG_ENABLED.get()
-}
-
-/// Writes a structured [`PodError`] (including any multi-line compiler diagnostic) to standard error.
-pub fn pod_error(error: &PodError) {
-    write_pod_error(&mut io::stderr().lock(), error);
 }
 
 /// Enables or disables verbose debug logging.
@@ -76,18 +103,13 @@ pub fn set_debug_enabled(enabled: bool) {
 /// Writes a debug diagnostic message (`DEBUG: <message>`) to `writer` when debug mode is enabled.
 pub fn write_debug<W: Write>(writer: &mut W, message: &str) {
     if is_debug_enabled() {
-        write_line(writer, "DEBUG: ", message);
+        let _ = write_line(writer, "DEBUG: ", message);
     }
-}
-
-/// Writes an error diagnostic message (`ERROR: <message>`) to the provided output stream.
-pub fn write_error<W: Write>(writer: &mut W, message: &str) {
-    write_line(writer, "ERROR: ", message);
 }
 
 /// Writes an informational diagnostic message (`INFO: <message>`) to the provided output stream.
 pub fn write_info<W: Write>(writer: &mut W, message: &str) {
-    write_line(writer, "INFO: ", message);
+    let _ = write_line(writer, "INFO: ", message);
 }
 
 /// Writes each line of `content` prefixed with its right-aligned 1-based line number to `writer`.
@@ -97,15 +119,17 @@ pub fn write_numbered_lines<W: Write>(writer: &mut W, content: &str) {
         return;
     }
     let width = (total_lines.checked_ilog10().unwrap_or(0) as usize + 1).max(MIN_LINE_NUMBER_WIDTH);
-    let mut line_buffer = String::with_capacity(128);
+    let mut line_buffer = String::with_capacity(INITIAL_LINE_BUFFER_CAPACITY);
     for (zero_based, line) in content.lines().enumerate() {
         line_buffer.clear();
         let line_number = zero_based + 1;
         let _ = write!(&mut line_buffer, "{line_number:>width$}: ");
         let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(line_buffer.len());
-        append_sanitized(&mut line_buffer, line, remaining);
+        string::push_sanitized_str(&mut line_buffer, line, remaining);
         line_buffer.push('\n');
-        let _ = writer.write_all(line_buffer.as_bytes());
+        if writer.write_all(line_buffer.as_bytes()).is_err() {
+            break;
+        }
     }
 }
 
@@ -113,78 +137,86 @@ pub fn write_numbered_lines<W: Write>(writer: &mut W, content: &str) {
 pub fn write_pod_error<W: Write>(writer: &mut W, error: &PodError) {
     let rendered = error.to_string();
     if error.diagnostic().is_none() {
-        write_error(writer, &rendered);
+        let _ = write_line(writer, "ERROR: ", &rendered);
         return;
     }
     let mut lines = rendered.lines();
-    if let Some(header) = lines.next() {
-        write_line(writer, "ERROR: ", header);
+    if let Some(header) = lines.next()
+        && write_line(writer, "ERROR: ", header).is_err()
+    {
+        return;
     }
     for body_line in lines {
-        write_line(writer, "", body_line);
+        if write_line(writer, "", body_line).is_err() {
+            break;
+        }
     }
 }
 
 /// Writes a standard output line (`<message>`) to the provided output stream.
 pub fn write_print<W: Write>(writer: &mut W, message: &str) {
-    write_line(writer, "", message);
+    let _ = write_line(writer, "", message);
 }
 
 /// Writes a warning diagnostic message (`WARNING: <message>`) to the provided output stream.
 pub fn write_warning<W: Write>(writer: &mut W, message: &str) {
-    write_line(writer, "WARNING: ", message);
+    let _ = write_line(writer, "WARNING: ", message);
 }
 
-/// Clamps `text` to `max_bytes` on a UTF-8 boundary and appends sanitized characters into `buffer`.
-fn append_sanitized(buffer: &mut String, text: &str, max_bytes: usize) {
-    append_sanitized_slice(buffer, string::clamp_utf8_prefix(text, max_bytes));
+/// Routes a debug message into the thread-local test capture buffer when active.
+#[cfg(test)]
+fn capture_debug_message(message: &str) -> bool {
+    DEBUG_CAPTURE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(buffer) = slot.as_mut()
+        {
+            let _ = write_line(buffer, "DEBUG: ", message);
+            return true;
+        }
+        false
+    })
 }
 
-/// Appends `text` into `buffer`, copying directly when clean or sanitizing control/BiDi characters otherwise.
-fn append_sanitized_slice(buffer: &mut String, text: &str) {
-    if !string::contains_control_or_bidi(text) {
-        buffer.push_str(text);
-        return;
-    }
-    for character in text.chars() {
-        buffer.push(string::sanitize_char(character));
-    }
+/// Formats `prefix` and `clamped` into `buffer` and writes the terminated line to `writer`.
+fn format_and_write_line<W: Write>(
+    writer: &mut W,
+    buffer: &mut String,
+    prefix: &str,
+    clamped: &str,
+) -> io::Result<()> {
+    buffer.clear();
+    let needed = prefix.len() + clamped.len() + 1;
+    buffer.reserve(needed);
+    buffer.push_str(prefix);
+    string::push_sanitized_str(buffer, clamped, clamped.len());
+    buffer.push('\n');
+    writer.write_all(buffer.as_bytes())
 }
 
 /// Formats a single sanitized output line with `prefix`, clamped to [`MAX_LOG_MESSAGE_BYTES`], and writes it to `writer`.
-fn write_line<W: Write>(writer: &mut W, prefix: &str, message: &str) {
+fn write_line<W: Write>(writer: &mut W, prefix: &str, message: &str) -> io::Result<()> {
     let clamped = string::clamp_utf8_prefix(message, MAX_LOG_MESSAGE_BYTES);
-    let mut line = String::with_capacity(prefix.len() + clamped.len() + 1);
-    line.push_str(prefix);
-    append_sanitized_slice(&mut line, clamped);
-    line.push('\n');
-    let _ = writer.write_all(line.as_bytes());
+    LINE_SCRATCH.with(|cell| {
+        if let Ok(mut buffer) = cell.try_borrow_mut() {
+            format_and_write_line(writer, &mut buffer, prefix, clamped)
+        } else {
+            let mut fallback = String::with_capacity(prefix.len() + clamped.len() + 1);
+            format_and_write_line(writer, &mut fallback, prefix, clamped)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
     use std::panic::{self, AssertUnwindSafe};
     use std::thread;
 
     use crate::error::{CliError, CliErrorKind, PodError, RecipeError, RecipeErrorKind};
+    use crate::io::system::test_support::BrokenPipeWriter;
     use super::{
-        DebugGuard, MAX_LOG_MESSAGE_BYTES, debug, info, is_debug_enabled, pod_error,
-        set_debug_enabled, write_debug, write_error, write_info, write_numbered_lines,
-        write_pod_error, write_print, write_warning,
+        DebugGuard, MAX_LOG_MESSAGE_BYTES, debug, is_debug_enabled, set_debug_enabled, write_debug,
+        write_info, write_numbered_lines, write_pod_error, write_print, write_warning,
     };
-
-    struct FailingWriter;
-
-    impl Write for FailingWriter {
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-        }
-
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-        }
-    }
 
     #[test]
     fn debug_guard_restores_state_across_panics() {
@@ -203,13 +235,13 @@ mod tests {
     #[test]
     fn red_team_control_escape_bidi_and_oversized_utf8_bounds() {
         let mut buffer = Vec::new();
-        write_error(
+        write_warning(
             &mut buffer,
             "bad\nINFO: Forged line\rWARNING: Overwritten\x1b[31mANSI\0null\u{009b}CSI\u{202e}RLO",
         );
         let output = String::from_utf8(buffer).unwrap();
         assert_eq!(output.lines().count(), 1);
-        assert!(output.starts_with("ERROR: "));
+        assert!(output.starts_with("WARNING: "));
         assert!(!output.contains('\r'));
         assert!(!output.contains('\x1b'));
         assert!(!output.contains('\0'));
@@ -224,11 +256,11 @@ mod tests {
         assert!(trimmed.len() <= MAX_LOG_MESSAGE_BYTES);
         assert!(trimmed.ends_with('ä'));
 
-        let mut failing = FailingWriter;
-        write_error(&mut failing, "graceful broken pipe handling");
+        let mut failing = BrokenPipeWriter;
         write_info(&mut failing, "graceful broken pipe handling");
         write_print(&mut failing, "graceful broken pipe handling");
         write_warning(&mut failing, "graceful broken pipe handling");
+        write_numbered_lines(&mut failing, "line1\nline2\n");
     }
 
     #[test]
@@ -263,15 +295,19 @@ mod tests {
         debug("suppressed stderr debug output");
         assert!(buffer.is_empty());
 
-        let _enabled = DebugGuard::new(true);
+        let enabled = DebugGuard::new(true);
         assert!(is_debug_enabled());
+        debug("captured stderr debug output");
+        assert_eq!(
+            enabled.captured_output(),
+            "DEBUG: captured stderr debug output\n"
+        );
         write_debug(&mut buffer, "Debug mode is enabled.");
         write_info(&mut buffer, "Simulate mode is active.");
         write_warning(
             &mut buffer,
             "Podoxide is running with elevated privileges (sudo).",
         );
-        write_error(&mut buffer, "Podman 5.8.0 or higher is required.");
         write_print(&mut buffer, "Podoxide 0.1.0");
         write_numbered_lines(&mut buffer, "first line\nsecond line\n");
 
@@ -280,7 +316,6 @@ mod tests {
         assert!(!output.contains("Suppressed debug message."));
         assert!(output.contains("INFO: Simulate mode is active.\n"));
         assert!(output.contains("WARNING: Podoxide is running with elevated privileges (sudo).\n"));
-        assert!(output.contains("ERROR: Podman 5.8.0 or higher is required.\n"));
         assert!(output.contains("Podoxide 0.1.0\n"));
         assert!(output.contains("  1: first line\n  2: second line\n"));
 
@@ -315,30 +350,26 @@ mod tests {
         let plain_output = String::from_utf8(plain_buffer).unwrap();
         assert_eq!(plain_output.lines().count(), 1);
         assert!(plain_output.starts_with("ERROR: CLI error:"));
-
-        debug("test stderr debug output");
-        info("test stderr info output");
-        pod_error(&plain_error);
     }
 
     #[test]
     fn write_numbered_lines_handles_empty_crlf_and_four_digit_line_counts() {
-        let mut empty_buf = Vec::new();
-        write_numbered_lines(&mut empty_buf, "");
-        assert!(empty_buf.is_empty());
+        let mut empty_buffer = Vec::new();
+        write_numbered_lines(&mut empty_buffer, "");
+        assert!(empty_buffer.is_empty());
 
-        let mut crlf_buf = Vec::new();
-        write_numbered_lines(&mut crlf_buf, "alpha\r\nbeta\r\n");
+        let mut crlf_buffer = Vec::new();
+        write_numbered_lines(&mut crlf_buffer, "alpha\r\nbeta\r\n");
         assert_eq!(
-            String::from_utf8(crlf_buf).unwrap(),
+            String::from_utf8(crlf_buffer).unwrap(),
             "  1: alpha\n  2: beta\n"
         );
 
         let thousand = "x\n".repeat(1000);
-        let mut large_buf = Vec::new();
-        write_numbered_lines(&mut large_buf, &thousand);
-        let large_out = String::from_utf8(large_buf).unwrap();
-        let mut lines = large_out.lines();
+        let mut large_buffer = Vec::new();
+        write_numbered_lines(&mut large_buffer, &thousand);
+        let large_output = String::from_utf8(large_buffer).unwrap();
+        let mut lines = large_output.lines();
         assert_eq!(lines.next(), Some("   1: x"));
         assert_eq!(lines.last(), Some("1000: x"));
     }

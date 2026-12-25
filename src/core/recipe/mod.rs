@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Recipe model (`.pod`), PSL recipe loading, container name resolution, and semantic validation.
+//! Recipe model (`.pod`), PSL recipe loading, container name resolution, semantic validation, and pod/recipe lifecycle orchestration.
 
 mod directives;
+mod lifecycle;
 mod parser;
 mod resolve;
 pub(crate) mod tokenizer;
-pub(crate) mod validation;
+mod update;
+mod validation;
 
 use std::path::Path;
 use std::str::FromStr;
@@ -16,8 +18,9 @@ use crate::core::config::Config;
 use crate::core::container::Container;
 use crate::core::pod::Pod;
 use crate::error::{PodError, RecipeError};
-use crate::io::system::fs;
-use crate::utilities::path;
+pub use self::lifecycle::{create, down, reload, remove, restart, start, stop, up};
+pub(crate) use self::update::{pull_with_cache, update_with_cache};
+pub(crate) use self::validation::{is_valid_pod_command, validate_pod_command_tokens};
 
 /// File extension for PodScript Language recipe files.
 pub const RECIPE_EXTENSION: &str = ".pod";
@@ -35,19 +38,6 @@ impl Recipe {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Evaluates whether `<recipes_dir>/<recipe_name>.pod` is a valid path that exists on disk.
-    #[must_use]
-    pub fn file_exists(recipes_dir: &Path, recipe_name: &str) -> bool {
-        if !parser::is_valid_load_target(recipes_dir, recipe_name) {
-            return false;
-        }
-        fs::file_exists(&path::build_full_path(
-            recipes_dir,
-            recipe_name,
-            RECIPE_EXTENSION,
-        ))
     }
 
     /// Loads, parses, and semantically validates `<recipes.path>/<recipe_name>.pod` against `config`.
@@ -75,22 +65,13 @@ impl Recipe {
         parser::read_validated_file(path)
     }
 
-    /// Resolves a container reference (`1..=N`, `*suffix`, or name) to its matching [`Container`] in this recipe.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecipeError`] with [`RecipeErrorKind::ContainerNotFound`](crate::error::RecipeErrorKind::ContainerNotFound) when no container matches.
-    pub fn resolve_container(&self, container_spec: &str) -> Result<&Container, RecipeError> {
-        resolve::resolve_container_entry(self, container_spec).map(|(_, container, _)| container)
-    }
-
     /// Resolves a container reference (`1..=N`, `*suffix`, or name) to its 0-based index in `self.containers`.
     ///
     /// # Errors
     ///
     /// Returns [`RecipeError`] with [`RecipeErrorKind::ContainerNotFound`](crate::error::RecipeErrorKind::ContainerNotFound) when no container matches.
     pub fn resolve_container_index(&self, container_spec: &str) -> Result<usize, RecipeError> {
-        resolve::resolve_container_entry(self, container_spec).map(|(index, _, _)| index)
+        resolve::resolve_container_entry(self, container_spec).map(|resolved| resolved.index)
     }
 
     /// Resolves a container reference (`1..=N`, `*suffix`, or name) against this recipe's containers.
@@ -99,7 +80,8 @@ impl Recipe {
     ///
     /// Returns [`RecipeError`] with [`RecipeErrorKind::ContainerNotFound`](crate::error::RecipeErrorKind::ContainerNotFound) when no container matches.
     pub fn resolve_container_name(&self, container_spec: &str) -> Result<String, RecipeError> {
-        resolve::resolve_container_entry(self, container_spec).map(|(_, _, name)| name.into_owned())
+        resolve::resolve_container_entry(self, container_spec)
+            .map(|resolved| resolved.name.into_owned())
     }
 }
 
@@ -114,8 +96,14 @@ impl FromStr for Recipe {
 #[cfg(test)]
 mod directives_tests;
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod lifecycle_validation_tests;
+#[cfg(test)]
 mod parser_tests;
 #[cfg(test)]
 mod resolve_tests;
+#[cfg(test)]
+mod update_tests;
 #[cfg(test)]
 mod validation_tests;

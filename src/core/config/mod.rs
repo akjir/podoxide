@@ -14,6 +14,7 @@ use std::str::FromStr;
 use crate::error::PodError;
 use crate::utilities::path as path_util;
 pub use self::path::{extract_config_stem, resolve_config_name, resolve_config_path, validate_editor};
+pub(crate) use self::path::validate_load_path;
 
 /// Default configuration name when `--config` is not specified.
 pub const DEFAULT_CONFIG_NAME: &str = "pods";
@@ -118,27 +119,11 @@ pub struct PodsConfig {
     pub path: PathBuf,
 }
 
-impl PodsConfig {
-    /// Creates a new [`PodsConfig`] with default settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 /// Recipe directory and group configuration settings (`recipes` block in `pods.conf`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecipesConfig {
     pub groups: BTreeMap<String, Vec<String>>,
     pub path: PathBuf,
-}
-
-impl RecipesConfig {
-    /// Creates a new [`RecipesConfig`] with default settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
 }
 
 impl Default for RecipesConfig {

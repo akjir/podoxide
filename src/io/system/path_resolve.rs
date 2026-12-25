@@ -30,18 +30,6 @@ pub(super) fn get_absolute_path(target_path: &Path) -> PathBuf {
     path::normalize_lexical_path(working_path.as_ref())
 }
 
-/// Anchors a relative `target_path` to the process current working directory (`env::current_dir()`),
-/// or returns `target_path` borrowed as-is when it is already absolute or empty.
-pub(super) fn resolve_working_path(target_path: &Path) -> Cow<'_, Path> {
-    if target_path.as_os_str().is_empty() || target_path.is_absolute() {
-        return Cow::Borrowed(target_path);
-    }
-    let Ok(current_dir) = env::current_dir() else {
-        return Cow::Borrowed(target_path);
-    };
-    Cow::Owned(current_dir.join(target_path))
-}
-
 /// Appends and resolves all components of `target_path` onto `resolved` with bounded symlink expansion.
 fn append_resolved_path(
     resolved: &mut PathBuf,
@@ -54,7 +42,7 @@ fn append_resolved_path(
     ControlFlow::Continue(())
 }
 
-/// Applies a path component to `resolved` and resolves existing or symlinked prefixes before `..`.
+/// Applies a path component to `resolved` and resolves symlinks before `..`.
 fn apply_resolved_component(
     resolved: &mut PathBuf,
     component: Component<'_>,
@@ -69,17 +57,24 @@ fn apply_resolved_component(
         Component::CurDir => {}
         Component::ParentDir => path::pop_relative_or_absolute(resolved),
         Component::Normal(part) => {
+            if resolved
+                .as_os_str()
+                .len()
+                .saturating_add(part.len())
+                .saturating_add(1)
+                > MAX_RESOLVED_PATH_BYTES
+            {
+                return ControlFlow::Break(());
+            }
             resolved.push(part);
             resolve_normal_component(resolved, remaining_symlinks)?;
         }
     }
-    if resolved.as_os_str().len() > MAX_RESOLVED_PATH_BYTES {
-        return ControlFlow::Break(());
-    }
     ControlFlow::Continue(())
 }
 
-/// Resolves `target_path` component by component, canonicalizing existing prefixes and expanding symlinks along the way.
+/// Resolves `target_path` component by component, expanding symlinks along the way in `O(D)` syscalls.
+#[must_use]
 fn resolve_absolute_components(target_path: &Path) -> PathBuf {
     let mut resolved =
         PathBuf::with_capacity(target_path.as_os_str().len().min(MAX_RESOLVED_PATH_BYTES));
@@ -90,21 +85,11 @@ fn resolve_absolute_components(target_path: &Path) -> PathBuf {
     resolved
 }
 
-/// Resolves the most recently appended normal component in `resolved` via canonicalization or bounded symlink expansion.
+/// Resolves the most recently appended normal component in `resolved` via a single bounded `read_link` check.
 fn resolve_normal_component(
     resolved: &mut PathBuf,
     remaining_symlinks: &mut usize,
 ) -> ControlFlow<()> {
-    if resolved.as_os_str().len() > MAX_RESOLVED_PATH_BYTES {
-        return ControlFlow::Break(());
-    }
-    if let Ok(canonical) = fs::canonicalize(&*resolved) {
-        if canonical.as_os_str().len() > MAX_RESOLVED_PATH_BYTES {
-            return ControlFlow::Break(());
-        }
-        *resolved = canonical;
-        return ControlFlow::Continue(());
-    }
     let Ok(link_target) = fs::read_link(&*resolved) else {
         return ControlFlow::Continue(());
     };
@@ -116,13 +101,26 @@ fn resolve_normal_component(
     append_resolved_path(resolved, &link_target, remaining_symlinks)
 }
 
+/// Anchors a relative `target_path` to the process current working directory (`env::current_dir()`),
+/// or returns `target_path` borrowed as-is when it is already absolute or empty.
+#[must_use]
+fn resolve_working_path(target_path: &Path) -> Cow<'_, Path> {
+    if target_path.as_os_str().is_empty() || target_path.is_absolute() {
+        return Cow::Borrowed(target_path);
+    }
+    let Ok(current_dir) = env::current_dir() else {
+        return Cow::Borrowed(target_path);
+    };
+    Cow::Owned(current_dir.join(target_path))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::os::unix::fs as unix_fs;
     use std::path::{Path, PathBuf};
 
-    use crate::io::system::fs::TestTempDir;
+    use crate::io::system::test_support::TestTempDir;
     use crate::utilities::path;
     use super::get_absolute_path;
 

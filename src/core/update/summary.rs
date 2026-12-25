@@ -3,11 +3,11 @@
 
 //! Grouped outcome summary accumulation and rendering for pod and container updates.
 
-use std::fmt::Write as _;
 use std::io::Write;
 
-use crate::core::log;
 use crate::io::exec::podman::PullOutcome;
+use crate::io::log;
+use crate::utilities::string;
 use super::{ContainerPullRecord, PodUpdateResult, SummaryKind, SummaryScope, UpdateAction};
 
 /// Maximum number of formatted entries retained per summary bucket.
@@ -117,8 +117,17 @@ impl UpdateSummary {
         if self.simulated.count > 0 {
             return self.format_simulated_footer();
         }
-        match (self.kind, self.scope) {
-            (SummaryKind::ImagePull, SummaryScope::Container) => format!(
+        match self.kind {
+            SummaryKind::ImagePull => self.format_image_pull_footer(),
+            SummaryKind::LifecycleUpdate => self.format_lifecycle_footer(),
+        }
+    }
+
+    /// Formats the concluding checked totals line for `pods image update`.
+    #[must_use]
+    fn format_image_pull_footer(&self) -> String {
+        match self.scope {
+            SummaryScope::Container => format!(
                 "Checked {} {}: {} updated, {} up to date, {} failed.",
                 self.images_checked,
                 pluralize(self.images_checked, "image", "images"),
@@ -126,7 +135,7 @@ impl UpdateSummary {
                 self.images_up_to_date,
                 self.images_failed,
             ),
-            (SummaryKind::ImagePull, SummaryScope::Pod) => format!(
+            SummaryScope::Pod => format!(
                 "Checked {} {} ({} {}): {} updated, {} up to date, {} failed.",
                 self.targets_checked,
                 pluralize(self.targets_checked, "pod", "pods"),
@@ -136,7 +145,14 @@ impl UpdateSummary {
                 self.images_up_to_date,
                 self.images_failed,
             ),
-            (SummaryKind::LifecycleUpdate, SummaryScope::Container) => format!(
+        }
+    }
+
+    /// Formats the concluding checked totals line for `pods update`.
+    #[must_use]
+    fn format_lifecycle_footer(&self) -> String {
+        match self.scope {
+            SummaryScope::Container => format!(
                 "Checked {} {}: {} reloaded, {} up to date, {} failed.",
                 self.targets_checked,
                 pluralize(self.targets_checked, "container", "containers"),
@@ -144,7 +160,7 @@ impl UpdateSummary {
                 self.up_to_date.count,
                 self.failed.count,
             ),
-            (SummaryKind::LifecycleUpdate, SummaryScope::Pod) => format!(
+            SummaryScope::Pod => format!(
                 "Checked {} {} ({} {}): {} reloaded, {} up to date, {} failed.",
                 self.targets_checked,
                 pluralize(self.targets_checked, "pod", "pods"),
@@ -195,21 +211,20 @@ impl UpdateSummary {
         record: &ContainerPullRecord,
     ) {
         match action {
-            UpdateAction::Failed => {
-                let entry = if record.outcome == PullOutcome::Failed {
+            UpdateAction::Failed => self.failed.push_with(|| {
+                if record.outcome == PullOutcome::Failed {
                     format!("{} ({})", record.container_name, record.image)
                 } else {
                     format!("{}: reload failed", record.container_name)
-                };
-                self.failed.push(entry);
-            }
-            UpdateAction::Reloaded => self
+                }
+            }),
+            UpdateAction::Reloaded | UpdateAction::Updated => self
                 .changed
-                .push(format!("{} ({})", record.container_name, record.image)),
+                .push_with(|| format!("{} ({})", record.container_name, record.image)),
             UpdateAction::Simulated => self
                 .simulated
-                .push(format!("{} ({})", record.container_name, record.image)),
-            UpdateAction::UpToDate => self.up_to_date.push(record.container_name.clone()),
+                .push_with(|| format!("{} ({})", record.container_name, record.image)),
+            UpdateAction::UpToDate => self.up_to_date.push_with(|| record.container_name.clone()),
         }
     }
 
@@ -218,14 +233,14 @@ impl UpdateSummary {
         match record.outcome {
             PullOutcome::Failed => self
                 .failed
-                .push(format!("{} ({})", record.container_name, record.image)),
+                .push_with(|| format!("{} ({})", record.container_name, record.image)),
             PullOutcome::Simulated => self
                 .simulated
-                .push(format!("{} ({})", record.container_name, record.image)),
-            PullOutcome::UpToDate => self.up_to_date.push(record.container_name.clone()),
+                .push_with(|| format!("{} ({})", record.container_name, record.image)),
+            PullOutcome::UpToDate => self.up_to_date.push_with(|| record.container_name.clone()),
             PullOutcome::Updated => self
                 .changed
-                .push(format!("{} ({})", record.container_name, record.image)),
+                .push_with(|| format!("{} ({})", record.container_name, record.image)),
         }
     }
 
@@ -237,24 +252,21 @@ impl UpdateSummary {
         containers: &[ContainerPullRecord],
     ) {
         match action {
-            UpdateAction::Failed => {
+            UpdateAction::Failed => self.failed.push_with(|| {
                 let has_failed_pull = containers
                     .iter()
                     .any(|record| record.outcome == PullOutcome::Failed);
-                let entry = if has_failed_pull {
+                if has_failed_pull {
                     format_pod_detail_entry(label, containers, PullOutcome::Failed)
                 } else {
                     format!("{label}: reload failed")
-                };
-                self.failed.push(entry);
-            }
-            UpdateAction::Reloaded => self.changed.push(format_pod_detail_entry(
-                label,
-                containers,
-                PullOutcome::Updated,
-            )),
-            UpdateAction::Simulated => self.simulated.push(label.to_owned()),
-            UpdateAction::UpToDate => self.up_to_date.push(label.to_owned()),
+                }
+            }),
+            UpdateAction::Reloaded | UpdateAction::Updated => self
+                .changed
+                .push_with(|| format_pod_detail_entry(label, containers, PullOutcome::Updated)),
+            UpdateAction::Simulated => self.simulated.push_with(|| label.to_owned()),
+            UpdateAction::UpToDate => self.up_to_date.push_with(|| label.to_owned()),
         }
     }
 
@@ -272,25 +284,19 @@ impl UpdateSummary {
             }
         }
         if any_simulated {
-            self.simulated.push(label.to_owned());
+            self.simulated.push_with(|| label.to_owned());
             return;
         }
         if any_updated {
-            self.changed.push(format_pod_detail_entry(
-                label,
-                containers,
-                PullOutcome::Updated,
-            ));
+            self.changed
+                .push_with(|| format_pod_detail_entry(label, containers, PullOutcome::Updated));
         }
         if any_failed {
-            self.failed.push(format_pod_detail_entry(
-                label,
-                containers,
-                PullOutcome::Failed,
-            ));
+            self.failed
+                .push_with(|| format_pod_detail_entry(label, containers, PullOutcome::Failed));
         }
         if !any_updated && !any_failed {
-            self.up_to_date.push(label.to_owned());
+            self.up_to_date.push_with(|| label.to_owned());
         }
     }
 
@@ -318,16 +324,16 @@ struct SummaryBucket {
 }
 
 impl SummaryBucket {
-    /// Increments the recorded count and stores `item` when below [`MAX_SUMMARY_ENTRIES`].
-    fn push(&mut self, item: String) {
+    /// Increments the recorded count and lazily constructs an entry only when below [`MAX_SUMMARY_ENTRIES`].
+    fn push_with<F: FnOnce() -> String>(&mut self, build_item: F) {
         self.count = self.count.saturating_add(1);
         if self.items.len() < MAX_SUMMARY_ENTRIES {
-            self.items.push(item);
+            self.items.push(build_item());
         }
     }
 }
 
-/// Formats `<pod_label>: <container> (<image>), ...` for all records matching `filter`.
+/// Formats `<pod_label>: <container> (<image>), ...` bounded to [`log::MAX_LOG_MESSAGE_BYTES`] for all records matching `filter`.
 #[must_use]
 pub(super) fn format_pod_detail_entry(
     pod_label: &str,
@@ -343,19 +349,21 @@ pub(super) fn format_pod_detail_entry(
         )
         .min(log::MAX_LOG_MESSAGE_BYTES);
     let mut line = String::with_capacity(estimated);
-    line.push_str(pod_label);
+    let clamped_label = string::clamp_utf8_prefix(pod_label, log::MAX_LOG_MESSAGE_BYTES);
+    line.push_str(clamped_label);
+    if clamped_label.len() < pod_label.len() {
+        return line;
+    }
     let mut matched = false;
     for record in containers {
         if record.outcome != filter {
             continue;
         }
-        if matched {
-            line.push_str(", ");
-        } else {
-            line.push_str(": ");
-            matched = true;
+        let separator = if matched { ", " } else { ": " };
+        matched = true;
+        if !append_bounded_detail(&mut line, separator, &record.container_name, &record.image) {
+            break;
         }
-        let _ = write!(line, "{} ({})", record.container_name, record.image);
     }
     line
 }
@@ -369,6 +377,38 @@ pub(super) fn format_pod_label(pod_id: &str, pod_name: &str) -> String {
     } else {
         format!("{pod_id} ({trimmed})")
     }
+}
+
+/// Appends `<separator><container_name> (<image>)` to `line` without exceeding [`log::MAX_LOG_MESSAGE_BYTES`], returning `false` if truncated.
+fn append_bounded_detail(
+    line: &mut String,
+    separator: &str,
+    container_name: &str,
+    image: &str,
+) -> bool {
+    let remaining_total = log::MAX_LOG_MESSAGE_BYTES.saturating_sub(line.len());
+    if remaining_total < separator.len() {
+        return false;
+    }
+    let remaining_after_separator = remaining_total - separator.len();
+    let clamped_name = string::clamp_utf8_prefix(container_name, remaining_after_separator);
+    if !container_name.is_empty() && clamped_name.is_empty() {
+        return false;
+    }
+    line.push_str(separator);
+    line.push_str(clamped_name);
+    if clamped_name.len() < container_name.len() {
+        return false;
+    }
+    for part in [" (", image, ")"] {
+        let remaining = log::MAX_LOG_MESSAGE_BYTES.saturating_sub(line.len());
+        let clamped = string::clamp_utf8_prefix(part, remaining);
+        line.push_str(clamped);
+        if clamped.len() < part.len() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `singular` when `count == 1`, or `plural` otherwise.
@@ -391,8 +431,13 @@ fn write_bucket<W: Write>(
         log::write_print(stdout, "");
     }
     log::write_print(stdout, &format!("  {title} ({}):", bucket.count));
+    let mut line = String::with_capacity(CONTAINER_DETAIL_ESTIMATE_BYTES);
     for item in &bucket.items {
-        log::write_print(stdout, &format!("    - {item}"));
+        line.clear();
+        line.push_str("    - ");
+        let remaining = log::MAX_LOG_MESSAGE_BYTES.saturating_sub(line.len());
+        line.push_str(string::clamp_utf8_prefix(item, remaining));
+        log::write_print(stdout, &line);
     }
     true
 }

@@ -37,16 +37,7 @@ fn apply_general_statement(
     statement: &PslStatement<'_>,
     seen: &mut u8,
 ) -> Result<(), ConfigError> {
-    let directive = match statement {
-        PslStatement::Block(block) => {
-            return Err(ConfigError::with_token(
-                ConfigErrorKind::UnexpectedBlock,
-                block.line,
-                block.name,
-            ));
-        }
-        PslStatement::Directive(directive) => directive,
-    };
+    let directive = expect_directive(statement)?;
 
     match directive.name {
         "editor" => {
@@ -85,16 +76,7 @@ fn apply_group_statement<'a>(
     group_lines: &mut BTreeMap<&'a str, usize>,
     statement: &'a PslStatement<'a>,
 ) -> Result<(), ConfigError> {
-    let directive = match statement {
-        PslStatement::Block(block) => {
-            return Err(ConfigError::with_token(
-                ConfigErrorKind::UnexpectedBlock,
-                block.line,
-                block.name,
-            ));
-        }
-        PslStatement::Directive(directive) => directive,
-    };
+    let directive = expect_directive(statement)?;
 
     if groups.contains_key(directive.name) {
         return Err(ConfigError::with_token(
@@ -115,16 +97,7 @@ fn apply_pods_statement(
     statement: &PslStatement<'_>,
     seen: &mut u8,
 ) -> Result<(), ConfigError> {
-    let directive = match statement {
-        PslStatement::Block(block) => {
-            return Err(ConfigError::with_token(
-                ConfigErrorKind::UnexpectedBlock,
-                block.line,
-                block.name,
-            ));
-        }
-        PslStatement::Directive(directive) => directive,
-    };
+    let directive = expect_directive(statement)?;
 
     match directive.name {
         "path" => {
@@ -146,6 +119,53 @@ fn apply_pods_statement(
     }
 }
 
+/// Validates and applies a `groups` sub-block inside the `recipes` block.
+fn apply_recipes_block(
+    recipes: &mut RecipesConfig,
+    block: &PslBlock<'_>,
+    seen: &mut u8,
+) -> Result<(), ConfigError> {
+    if block.name != "groups" {
+        return Err(ConfigError::with_token(
+            ConfigErrorKind::UnexpectedBlock,
+            block.line,
+            block.name,
+        ));
+    }
+    mark_seen(
+        seen,
+        SEEN_GROUPS,
+        ConfigErrorKind::DuplicateBlock,
+        block.line,
+        block.name,
+    )?;
+    parse_groups_block(recipes, block)
+}
+
+/// Validates and applies a `path` directive inside the `recipes` block.
+fn apply_recipes_directive(
+    recipes: &mut RecipesConfig,
+    directive: &PslDirective<'_>,
+    seen: &mut u8,
+) -> Result<(), ConfigError> {
+    if directive.name != "path" {
+        return Err(ConfigError::with_token(
+            ConfigErrorKind::UnknownDirective,
+            directive.line,
+            directive.name,
+        ));
+    }
+    mark_seen(
+        seen,
+        SEEN_RECIPES_PATH,
+        ConfigErrorKind::DuplicateDirective,
+        directive.line,
+        directive.name,
+    )?;
+    recipes.path = parse_path_directive(directive)?;
+    Ok(())
+}
+
 /// Validates and applies a statement inside the `recipes` block (`path` directive or `groups` sub-block).
 fn apply_recipes_statement(
     recipes: &mut RecipesConfig,
@@ -153,41 +173,8 @@ fn apply_recipes_statement(
     seen: &mut u8,
 ) -> Result<(), ConfigError> {
     match statement {
-        PslStatement::Block(block) => {
-            if block.name != "groups" {
-                return Err(ConfigError::with_token(
-                    ConfigErrorKind::UnexpectedBlock,
-                    block.line,
-                    block.name,
-                ));
-            }
-            mark_seen(
-                seen,
-                SEEN_GROUPS,
-                ConfigErrorKind::DuplicateBlock,
-                block.line,
-                block.name,
-            )?;
-            parse_groups_block(recipes, block)
-        }
-        PslStatement::Directive(directive) => {
-            if directive.name != "path" {
-                return Err(ConfigError::with_token(
-                    ConfigErrorKind::UnknownDirective,
-                    directive.line,
-                    directive.name,
-                ));
-            }
-            mark_seen(
-                seen,
-                SEEN_RECIPES_PATH,
-                ConfigErrorKind::DuplicateDirective,
-                directive.line,
-                directive.name,
-            )?;
-            recipes.path = parse_path_directive(directive)?;
-            Ok(())
-        }
+        PslStatement::Block(block) => apply_recipes_block(recipes, block, seen),
+        PslStatement::Directive(directive) => apply_recipes_directive(recipes, directive, seen),
     }
 }
 
@@ -197,42 +184,29 @@ fn apply_root_block(
     block: &PslBlock<'_>,
     seen: &mut u8,
 ) -> Result<(), ConfigError> {
+    let flag = match block.name {
+        "general" => SEEN_GENERAL,
+        "pods" => SEEN_PODS,
+        "recipes" => SEEN_RECIPES,
+        _ => {
+            return Err(ConfigError::with_token(
+                ConfigErrorKind::UnexpectedBlock,
+                block.line,
+                block.name,
+            ));
+        }
+    };
+    mark_seen(
+        seen,
+        flag,
+        ConfigErrorKind::DuplicateBlock,
+        block.line,
+        block.name,
+    )?;
     match block.name {
-        "general" => {
-            mark_seen(
-                seen,
-                SEEN_GENERAL,
-                ConfigErrorKind::DuplicateBlock,
-                block.line,
-                block.name,
-            )?;
-            parse_general_block(config, block)
-        }
-        "pods" => {
-            mark_seen(
-                seen,
-                SEEN_PODS,
-                ConfigErrorKind::DuplicateBlock,
-                block.line,
-                block.name,
-            )?;
-            parse_pods_block(&mut config.pods, block)
-        }
-        "recipes" => {
-            mark_seen(
-                seen,
-                SEEN_RECIPES,
-                ConfigErrorKind::DuplicateBlock,
-                block.line,
-                block.name,
-            )?;
-            parse_recipes_block(&mut config.recipes, block)
-        }
-        _ => Err(ConfigError::with_token(
-            ConfigErrorKind::UnexpectedBlock,
-            block.line,
-            block.name,
-        )),
+        "general" => parse_general_block(config, block),
+        "pods" => parse_pods_block(&mut config.pods, block),
+        _ => parse_recipes_block(&mut config.recipes, block),
     }
 }
 
@@ -280,6 +254,20 @@ fn ensure_no_block_arguments(block: &PslBlock<'_>) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
+}
+
+/// Extracts a [`PslDirective`] from `statement` or returns [`ConfigErrorKind::UnexpectedBlock`].
+fn expect_directive<'a>(
+    statement: &'a PslStatement<'a>,
+) -> Result<&'a PslDirective<'a>, ConfigError> {
+    match statement {
+        PslStatement::Block(block) => Err(ConfigError::with_token(
+            ConfigErrorKind::UnexpectedBlock,
+            block.line,
+            block.name,
+        )),
+        PslStatement::Directive(directive) => Ok(directive),
+    }
 }
 
 /// Sets `flag` in `seen` or returns a duplicate block/directive [`ConfigError`] if already set.

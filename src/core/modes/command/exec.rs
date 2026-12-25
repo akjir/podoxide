@@ -3,11 +3,12 @@
 
 //! Handler for `pods command exec <recipe> <command|index>`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::context::Context;
+use crate::core::modes::targets;
 use crate::core::pod::PodCommand;
-use crate::core::recipe::{Recipe, tokenizer};
+use crate::core::recipe::{self, Recipe};
 use crate::error::{CliError, CliErrorKind, PodError, RecipeError, RecipeErrorKind};
 use crate::io::exec::command::ExecOutcome;
 use crate::io::exec::podman::{self, ExecContainer};
@@ -37,10 +38,36 @@ use crate::utilities::string;
 /// Returns [`PodError`] if `<recipe>` or `<command|index>` is missing, the recipe is not
 /// registered, reading or validating the `.pod` file fails, the command or target container
 /// cannot be resolved, or `podman exec` fails.
-pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    execute_with(context, &mut stdout, &mut stderr)
+pub fn handle<W: Write, E: Write>(
+    context: &Context,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
+    if let Some(extra) = context.parameters.get(2) {
+        return Err(PodError::from(CliError::with_argument(
+            CliErrorKind::TooManyArguments,
+            extra,
+        )));
+    }
+    let (Some(target), Some(command_spec)) =
+        (context.parameters.first(), context.parameters.get(1))
+    else {
+        return Err(PodError::from(CliError::new(CliErrorKind::MissingTarget)));
+    };
+    if !string::is_valid_target_segment(target) {
+        return Err(PodError::from(CliError::with_argument(
+            CliErrorKind::InvalidTarget,
+            target,
+        )));
+    }
+    let recipe = targets::load_registered_recipe(context, target)?;
+    exec_command(
+        &recipe,
+        command_spec,
+        context.is_simulated(),
+        stdout,
+        stderr,
+    )
 }
 
 /// Resolves, validates, and executes `command_spec` against an already loaded `recipe`.
@@ -56,8 +83,8 @@ fn exec_command<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<ExecOutcome, PodError> {
-    let (key, command) = resolve_command(recipe, command_spec, stderr)?;
-    let execute_tokens = validate_command(key, command, command.line)?;
+    let (key, command) = resolve_command(recipe, command_spec)?;
+    let execute_tokens = recipe::validate_pod_command_tokens(key, command, command.line)?;
     let container_name =
         recipe
             .resolve_container_name(&command.container)
@@ -70,9 +97,6 @@ fn exec_command<W: Write, E: Write>(
                     recipe.pod.line
                 };
                 error.line = (line > 0).then_some(line);
-                if command.container_line > 0 {
-                    error = error.with_arg_index(1);
-                }
                 error
             })?;
     let prefix = format!(
@@ -93,51 +117,30 @@ fn exec_command<W: Write, E: Write>(
     )
 }
 
-/// Loads the target recipe from `context` and executes the requested command.
-///
-/// # Errors
-///
-/// Returns [`PodError`] if required CLI parameters are missing, the recipe is not registered
-/// or fails to load, or command resolution/execution fails.
-fn execute_with<W: Write, E: Write>(
-    context: &Context,
-    stdout: &mut W,
-    stderr: &mut E,
-) -> Result<ExecOutcome, PodError> {
-    let (Some(target), Some(command_spec)) =
-        (context.parameters.first(), context.parameters.get(1))
-    else {
-        return Err(PodError::from(CliError::new(CliErrorKind::MissingTarget)));
-    };
-    let recipe = super::load_target_recipe(context, target)?;
-    exec_command(
-        &recipe,
-        command_spec,
-        context.config.simulate,
-        stdout,
-        stderr,
-    )
-}
-
 /// Resolves `command_spec` by 1-based numeric index or exact command name from `recipe.pod.commands`.
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] with [`RecipeErrorKind::InvalidCommand`] (without blaming a recipe line)
 /// when no command matches `command_spec`.
-fn resolve_command<'a, E: Write>(
+fn resolve_command<'a>(
     recipe: &'a Recipe,
     command_spec: &str,
-    stderr: &mut E,
 ) -> Result<(&'a str, &'a PodCommand), PodError> {
     if let Some(index) =
         string::parse_ascii_u32(command_spec).and_then(|value| usize::try_from(value).ok())
     {
-        let valid_commands = super::get_valid_commands(recipe, true, stderr);
         return index
             .checked_sub(1)
-            .and_then(|zero_based| valid_commands.get(zero_based).copied())
-            .map(|command| (command.name.as_str(), command))
+            .and_then(|zero_based| {
+                recipe
+                    .pod
+                    .commands
+                    .iter()
+                    .filter(|(key, command)| recipe::is_valid_pod_command(key, command))
+                    .nth(zero_based)
+            })
+            .map(|(key, command)| (key.as_str(), command))
             .ok_or_else(|| {
                 PodError::from(RecipeError::without_line(
                     RecipeErrorKind::InvalidCommand,
@@ -156,41 +159,6 @@ fn resolve_command<'a, E: Write>(
                 command_spec,
             ))
         })
-}
-
-/// Validates that `command` specifies safe, non-empty `container` and `execute` fields and an optional valid `user` token.
-///
-/// # Errors
-///
-/// Returns [`PodError`] with [`RecipeErrorKind::InvalidCommand`] at `line` if `key`/`name`,
-/// `container`, or `execute` is missing/invalid, `execute` has unclosed quotes or an invalid
-/// program token, or `user` is not a valid token.
-fn validate_command(key: &str, command: &PodCommand, line: usize) -> Result<Vec<String>, PodError> {
-    if !string::is_valid_identifier(key) || key != command.name {
-        return Err(PodError::from(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidCommand,
-            line,
-            key,
-        )));
-    }
-    if !string::is_valid_text(&command.container) {
-        return Err(PodError::from(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidCommand,
-            line,
-            &command.name,
-        )));
-    }
-    let tokens = tokenizer::validate_execute_tokens(&command.execute, &command.name, line)?;
-    if let Some(user) = &command.user
-        && !string::is_valid_token(user)
-    {
-        return Err(PodError::from(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidCommand,
-            line,
-            user,
-        )));
-    }
-    Ok(tokens)
 }
 
 #[cfg(test)]

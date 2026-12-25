@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::iter;
 
-use crate::core::log::{self, MAX_LOG_MESSAGE_BYTES};
+use crate::io::log::{self, MAX_LOG_MESSAGE_BYTES};
 use crate::utilities::format::{self, MAX_FORMATTED_LINE_BYTES};
 use crate::utilities::string;
 
@@ -69,11 +69,20 @@ pub(super) fn write_preview_results<W: Write>(
 fn compute_preview_layout(entries: &[PreviewEntry], reclaimable: &str) -> PreviewLayout {
     let mut name_width = MIN_NAME_WIDTH;
     let mut max_created_chars = 0usize;
-    let mut max_size_chars = reclaimable.chars().count();
+    let mut max_size_chars = string::sanitized_display_width(reclaimable, MAX_LOG_MESSAGE_BYTES);
     for entry in entries {
-        name_width = name_width.max(entry.display_name.chars().count());
-        max_created_chars = max_created_chars.max(entry.created.chars().count());
-        max_size_chars = max_size_chars.max(entry.size.chars().count());
+        name_width = name_width.max(string::sanitized_display_width(
+            &entry.display_name,
+            MAX_LOG_MESSAGE_BYTES,
+        ));
+        max_created_chars = max_created_chars.max(string::sanitized_display_width(
+            &entry.created,
+            MAX_LOG_MESSAGE_BYTES,
+        ));
+        max_size_chars = max_size_chars.max(string::sanitized_display_width(
+            &entry.size,
+            MAX_LOG_MESSAGE_BYTES,
+        ));
     }
     name_width = name_width.min(MAX_FORMATTED_LINE_BYTES);
     let max_left = BULLET_PREFIX
@@ -95,21 +104,22 @@ fn compute_preview_layout(entries: &[PreviewEntry], reclaimable: &str) -> Previe
     }
 }
 
-/// Appends sanitized `text` into `buffer` and returns its visible character count.
-fn push_sanitized(buffer: &mut String, text: &str) -> usize {
-    if !string::contains_control_or_bidi(text) {
-        buffer.push_str(text);
-        return text.chars().count();
+/// Appends up to `count` ASCII spaces into `buffer` without exceeding [`MAX_LOG_MESSAGE_BYTES`].
+fn push_bounded_spaces(buffer: &mut String, count: usize) {
+    let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(buffer.len());
+    let bounded = count.min(remaining);
+    if bounded > 0 {
+        buffer.extend(iter::repeat_n(' ', bounded));
     }
-    let mut char_len = 0usize;
-    for character in text.chars() {
-        buffer.push(string::sanitize_char(character));
-        char_len += 1;
-    }
-    char_len
 }
 
-/// Formats a single [`PreviewEntry`] into reusable `buffer`, clamps to [`MAX_LOG_MESSAGE_BYTES`], and writes the line to `stdout`.
+/// Appends sanitized `text` into `buffer` within the remaining [`MAX_LOG_MESSAGE_BYTES`] budget and returns its terminal display width.
+fn push_sanitized(buffer: &mut String, text: &str) -> usize {
+    let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(buffer.len());
+    string::push_sanitized_display(buffer, text, remaining)
+}
+
+/// Formats a single [`PreviewEntry`] into reusable `buffer` within [`MAX_LOG_MESSAGE_BYTES`] and writes the line to `stdout`.
 fn write_preview_entry<W: Write>(
     buffer: &mut String,
     entry: &PreviewEntry,
@@ -120,10 +130,10 @@ fn write_preview_entry<W: Write>(
     buffer.push_str(BULLET_PREFIX);
     let name_chars = push_sanitized(buffer, &entry.display_name);
     let name_pad = layout.name_width.saturating_sub(name_chars);
-    buffer.extend(iter::repeat_n(' ', name_pad));
-    buffer.push_str(" (");
+    push_bounded_spaces(buffer, name_pad);
+    let _ = push_sanitized(buffer, " (");
     let created_chars = push_sanitized(buffer, &entry.created);
-    buffer.push(')');
+    let _ = push_sanitized(buffer, ")");
     let left_chars = BULLET_PREFIX
         .len()
         .saturating_add(name_chars.max(layout.name_width))
@@ -131,10 +141,9 @@ fn write_preview_entry<W: Write>(
         .saturating_add(created_chars);
     let clamped_target = layout.target_column.min(MAX_FORMATTED_LINE_BYTES);
     let size_pad = clamped_target.saturating_sub(left_chars).max(1);
-    buffer.extend(iter::repeat_n(' ', size_pad));
+    push_bounded_spaces(buffer, size_pad);
     let _ = push_sanitized(buffer, &entry.size);
-    let clamped_len = string::clamp_utf8_prefix(buffer, MAX_LOG_MESSAGE_BYTES).len();
-    buffer.truncate(clamped_len);
+    buffer.truncate(buffer.trim_end_matches(' ').len());
     buffer.push('\n');
     let _ = stdout.write_all(buffer.as_bytes());
 }

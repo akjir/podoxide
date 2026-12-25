@@ -6,10 +6,9 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
-use crate::error::diagnostic::{self, DiagnosticError};
-use crate::error::span;
-use crate::utilities::string;
+use crate::utilities::string::{self, MAX_ERROR_TOKEN_BYTES};
+use super::diagnostic::{self, DiagnosticError};
+use super::span;
 
 /// Recipe semantic validation or target container resolution error (`*.pod`).
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -9,7 +9,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{ConfigErrorKind, PodError};
-use crate::io::system::fs::{self as system_fs, TestTempDir};
+use crate::io::system::fs as system_fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{
     Config, DEFAULT_CONFIG_NAME, DEFAULT_CONFIG_PATH, DEFAULT_RECIPES_PATH, extract_config_stem,
     resolve_config_name, resolve_config_path, validate_editor,
@@ -21,10 +22,9 @@ fn extract_config_stem_resolve_config_and_validate_editor() {
     assert_eq!(extract_config_stem("./pods.conf"), Some("pods"));
     assert_eq!(extract_config_stem(".hidden"), Some(".hidden"));
     assert_eq!(extract_config_stem("./.hidden.conf"), Some(".hidden"));
-    assert_eq!(
-        extract_config_stem("../my.multi.ext.conf"),
-        Some("my.multi.ext")
-    );
+    assert_eq!(extract_config_stem("../my.multi.ext.conf"), None);
+    assert_eq!(extract_config_stem("configs/../../etc/secret.conf"), None);
+    assert_eq!(extract_config_stem("./.. .conf"), None);
     assert_eq!(
         extract_config_stem("/etc/pods/staging.conf"),
         Some("staging")
@@ -34,10 +34,22 @@ fn extract_config_stem_resolve_config_and_validate_editor() {
     assert_eq!(resolve_config_name(None), "pods");
     assert_eq!(resolve_config_name(Some(Path::new("staging"))), "staging");
     assert_eq!(resolve_config_name(Some(Path::new("."))), "pods");
+    assert_eq!(
+        resolve_config_name(Some(Path::new("../secret.conf"))),
+        "pods"
+    );
     assert_eq!(resolve_config_path(None), PathBuf::from("./pods.conf"));
     assert_eq!(
         resolve_config_path(Some(Path::new("staging"))),
         PathBuf::from("./staging.conf")
+    );
+    assert_eq!(
+        resolve_config_path(Some(Path::new("../secret"))),
+        PathBuf::from("./pods.conf")
+    );
+    assert_eq!(
+        resolve_config_path(Some(Path::new("configs/../../etc/secret"))),
+        PathBuf::from("./pods.conf")
     );
     assert_eq!(
         resolve_config_path(Some(Path::new("/etc/pods/staging.conf"))),

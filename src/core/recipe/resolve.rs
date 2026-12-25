@@ -10,10 +10,13 @@ use crate::error::{RecipeError, RecipeErrorKind};
 use crate::utilities::string;
 use super::Recipe;
 
-/// Matched 0-based container index, reference to [`Container`], and resolved container name.
-pub(super) type ResolvedContainer<'a> = (usize, &'a Container, Cow<'a, str>);
+/// Matched 0-based container index and resolved container name.
+pub(super) struct ResolvedContainer<'a> {
+    pub(super) index: usize,
+    pub(super) name: Cow<'a, str>,
+}
 
-/// Resolves `container_spec` (`1..=N`, `*suffix`, or name) against `recipe.containers`, returning the 0-based index, matched [`Container`], and its resolved name.
+/// Resolves `container_spec` (`1..=N`, `*suffix`, or name) against `recipe.containers`, returning the 0-based index and its resolved name.
 pub(super) fn resolve_container_entry<'a>(
     recipe: &'a Recipe,
     container_spec: &str,
@@ -32,8 +35,9 @@ pub(super) fn resolve_container_entry<'a>(
         ));
     }
     let trimmed_spec = container_spec.trim();
-    if let Some(index) =
-        string::parse_ascii_u32(trimmed_spec).and_then(|value| usize::try_from(value).ok())
+    if !trimmed_spec.starts_with('0')
+        && let Some(index) =
+            string::parse_ascii_u32(trimmed_spec).and_then(|value| usize::try_from(value).ok())
         && let Some(found) = resolve_by_index(recipe, index)?
     {
         return Ok(found);
@@ -42,12 +46,17 @@ pub(super) fn resolve_container_entry<'a>(
     if let Some(suffix) = normalized.strip_prefix('*') {
         return resolve_by_suffix(recipe, suffix, container_spec);
     }
-    let prefixed = format!("{}-{normalized}", recipe.pod.id);
-    if let Some(found) = find_container_by_exact_or_prefixed(
+    if !string::is_valid_container_suffix(&normalized) {
+        return Err(RecipeError::without_line(
+            RecipeErrorKind::ContainerNotFound,
+            container_spec,
+        ));
+    }
+    if let Some(found) = find_container_by_exact_or_suffix(
         &recipe.containers,
         &recipe.pod.id,
+        Some(&normalized),
         &normalized,
-        &prefixed,
     ) {
         return Ok(found);
     }
@@ -57,24 +66,35 @@ pub(super) fn resolve_container_entry<'a>(
     ))
 }
 
-/// Searches `containers` in a single pass for an exact match on `exact` or a fallback match on `prefixed`.
+/// Searches `containers` in a single pass for an optional exact match on `exact` or a fallback match on `<pod_id>-<suffix>`.
 #[must_use]
-fn find_container_by_exact_or_prefixed<'a>(
+fn find_container_by_exact_or_suffix<'a>(
     containers: &'a [Container],
     pod_id: &str,
-    exact: &str,
-    prefixed: &str,
+    exact: Option<&str>,
+    suffix: &str,
 ) -> Option<ResolvedContainer<'a>> {
     let mut fallback = None;
     for (index, container) in containers.iter().enumerate() {
         let Ok(resolved) = resolve_stored_container_name(container, pod_id, index + 1) else {
             continue;
         };
-        if resolved.as_ref() == exact {
-            return Some((index, container, resolved));
+        if exact.is_some_and(|expected| resolved.as_ref() == expected) {
+            return Some(ResolvedContainer {
+                index,
+                name: resolved,
+            });
         }
-        if fallback.is_none() && resolved.as_ref() == prefixed {
-            fallback = Some((index, container, resolved));
+        if fallback.is_none()
+            && resolved
+                .strip_prefix(pod_id)
+                .and_then(|rest| rest.strip_prefix('-'))
+                == Some(suffix)
+        {
+            fallback = Some(ResolvedContainer {
+                index,
+                name: resolved,
+            });
         }
     }
     fallback
@@ -92,7 +112,10 @@ fn resolve_by_index<'a>(
         return Ok(None);
     };
     let resolved = resolve_stored_container_name(container, &recipe.pod.id, index)?;
-    Ok(Some((zero_based, container, resolved)))
+    Ok(Some(ResolvedContainer {
+        index: zero_based,
+        name: resolved,
+    }))
 }
 
 /// Resolves a `*suffix` container target after verifying that `suffix` is a valid non-empty suffix.
@@ -107,9 +130,8 @@ fn resolve_by_suffix<'a>(
             raw_spec,
         ));
     }
-    let target = format!("{}-{suffix}", recipe.pod.id);
     if let Some(found) =
-        find_container_by_exact_or_prefixed(&recipe.containers, &recipe.pod.id, &target, &target)
+        find_container_by_exact_or_suffix(&recipe.containers, &recipe.pod.id, None, suffix)
     {
         return Ok(found);
     }

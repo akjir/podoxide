@@ -3,7 +3,7 @@
 
 //! Unit tests for recipe error formatting, diagnostics, and sanitization in [`super`].
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
+use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
 use super::{RecipeError, RecipeErrorKind};
 
 #[test]

@@ -3,45 +3,18 @@
 
 //! Handler for `pods config` (`pods config inspect`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::collections::BTreeSet;
+use std::io::Write;
 
-use crate::core::config::Config;
+use crate::core::config::{Config, MAX_GROUP_EXPANSION_DEPTH};
 use crate::core::context::Context;
 use crate::core::modes::targets::{self, RecipeStatus};
-use crate::core::recipe::RECIPE_EXTENSION;
 use crate::error::PodError;
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
-use super::render;
+use super::render::{self, GroupOutputLine, GroupValidationState, MAX_GROUP_OUTPUT_LINES};
 
-/// Upper bound on rendered lines in the `Groups:` tree output.
-pub(super) const MAX_GROUP_OUTPUT_LINES: usize = 4096;
-
-/// Entry in the rendered group hierarchy output queue.
-pub(super) enum GroupOutputLine {
-    Status { line: String, status: &'static str },
-    Text(String),
-}
-
-/// Mutable state accumulated while traversing configured recipe groups for display and validation.
-#[derive(Default)]
-pub(super) struct GroupValidationState<'a> {
-    pub(super) invalid_recipes: BTreeSet<&'a str>,
-    pub(super) max_line_length: usize,
-    pub(super) missing_recipes: BTreeSet<&'a str>,
-    pub(super) output_lines: Vec<GroupOutputLine>,
-    pub(super) referenced_recipes: BTreeSet<&'a str>,
-    pub(super) truncated: bool,
-    validation_cache: BTreeMap<&'a str, RecipeStatus>,
-}
-
-impl GroupValidationState<'_> {
-    /// Creates a new empty [`GroupValidationState`].
-    #[must_use]
-    fn new() -> Self {
-        Self::default()
-    }
-}
+/// Initial byte capacity reserved for the tree-rendering indentation prefix buffer.
+const INITIAL_TREE_PREFIX_CAPACITY: usize = 64;
 
 /// Displays the active configuration settings, directory status, group hierarchy tree,
 /// unreferenced recipes, and validation summary.
@@ -67,8 +40,8 @@ impl GroupValidationState<'_> {
 /// # Errors
 ///
 /// Returns [`PodError`] if a required filesystem query fails.
-pub fn handle(context: &Context) -> Result<(), PodError> {
-    inspect_with(&context.config, &mut io::stdout().lock())
+pub fn handle<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
+    inspect_with(&context.config, context.is_simulated(), stdout)
 }
 
 /// Appends a single group element (`@<subgroup>` or `<recipe>`) to `state`.
@@ -76,7 +49,7 @@ fn append_group_element<'a>(
     state: &mut GroupValidationState<'a>,
     config: &'a Config,
     element: &'a str,
-    prefix: &str,
+    prefix: &mut String,
     is_last: bool,
     visiting: &mut BTreeSet<&'a str>,
 ) {
@@ -100,7 +73,7 @@ fn append_group_elements<'a>(
     state: &mut GroupValidationState<'a>,
     config: &'a Config,
     elements: &'a [String],
-    prefix: &str,
+    prefix: &mut String,
     visiting: &mut BTreeSet<&'a str>,
 ) {
     let element_count = elements.len();
@@ -130,34 +103,46 @@ fn append_recipe_status_line<'a>(
         .push(GroupOutputLine::Status { line, status });
 }
 
-/// Expands a `@<subgroup>` reference and appends its entries, `[MISSING GROUP]`, or `[CYCLIC GROUP]` to `state`.
+/// Expands a `@<subgroup>` reference and appends its entries, `[MISSING GROUP]`, `[CYCLIC GROUP]`, or `[MAX DEPTH]` to `state`.
 fn append_subgroup<'a>(
     state: &mut GroupValidationState<'a>,
     config: &'a Config,
     subgroup_name: &'a str,
-    parent_prefix: &str,
+    prefix: &mut String,
     parent_is_last: bool,
     visiting: &mut BTreeSet<&'a str>,
 ) {
     if !has_output_capacity(state) {
         return;
     }
-    let indent = if parent_is_last { "    " } else { "│   " };
-    let child_prefix = format!("{parent_prefix}{indent}");
+    let saved_prefix_len = prefix.len();
+    prefix.push_str(if parent_is_last { "    " } else { "│   " });
     let Some(sub_elements) = config.recipes.groups.get(subgroup_name) else {
         state.output_lines.push(GroupOutputLine::Text(format!(
-            "{child_prefix}└── [MISSING GROUP]"
+            "{prefix}└── [MISSING GROUP]"
         )));
+        prefix.truncate(saved_prefix_len);
         return;
     };
     if !visiting.insert(subgroup_name) {
-        state.output_lines.push(GroupOutputLine::Text(format!(
-            "{child_prefix}└── [CYCLIC GROUP]"
-        )));
+        state
+            .output_lines
+            .push(GroupOutputLine::Text(format!("{prefix}└── [CYCLIC GROUP]")));
+        prefix.truncate(saved_prefix_len);
         return;
     }
-    append_group_elements(state, config, sub_elements, &child_prefix, visiting);
+    if visiting.len() > MAX_GROUP_EXPANSION_DEPTH {
+        state.depth_truncated = true;
+        state
+            .output_lines
+            .push(GroupOutputLine::Text(format!("{prefix}└── [MAX DEPTH]")));
+        visiting.remove(subgroup_name);
+        prefix.truncate(saved_prefix_len);
+        return;
+    }
+    append_group_elements(state, config, sub_elements, prefix, visiting);
     visiting.remove(subgroup_name);
+    prefix.truncate(saved_prefix_len);
 }
 
 /// Builds the group hierarchy output lines and recipe validation sets from `config`.
@@ -169,6 +154,7 @@ fn build_groups_state(config: &Config) -> GroupValidationState<'_> {
         collection::bounded_capacity(group_count.saturating_mul(4), MAX_COLLECTION_PREALLOC);
     state.output_lines = Vec::with_capacity(estimated_lines);
     let mut visiting = BTreeSet::new();
+    let mut prefix = String::with_capacity(INITIAL_TREE_PREFIX_CAPACITY);
 
     for (i, (group_name, elements)) in config.recipes.groups.iter().enumerate() {
         if !has_output_capacity(&mut state) {
@@ -178,7 +164,9 @@ fn build_groups_state(config: &Config) -> GroupValidationState<'_> {
             .output_lines
             .push(GroupOutputLine::Text(format!("  • {group_name}")));
         visiting.insert(group_name.as_str());
-        append_group_elements(&mut state, config, elements, "    ", &mut visiting);
+        prefix.clear();
+        prefix.push_str("    ");
+        append_group_elements(&mut state, config, elements, &mut prefix, &mut visiting);
         visiting.remove(group_name.as_str());
         if i + 1 < group_count && has_output_capacity(&mut state) {
             state
@@ -186,41 +174,39 @@ fn build_groups_state(config: &Config) -> GroupValidationState<'_> {
                 .push(GroupOutputLine::Text(String::new()));
         }
     }
-    for recipe_name in config.get_recipes() {
-        record_referenced_recipe(&mut state, config, recipe_name);
+    if state.depth_truncated || state.lines_truncated {
+        for recipe_name in config.get_recipes() {
+            record_referenced_recipe(&mut state, config, recipe_name);
+        }
     }
     state
 }
 
-/// Returns `true` while `state.output_lines` is below [`MAX_GROUP_OUTPUT_LINES`], marking `state.truncated` when full.
+/// Returns `true` while `state.output_lines` is below [`MAX_GROUP_OUTPUT_LINES`], marking `state.lines_truncated` when full.
 fn has_output_capacity(state: &mut GroupValidationState<'_>) -> bool {
     if state.output_lines.len() >= MAX_GROUP_OUTPUT_LINES {
-        state.truncated = true;
+        state.lines_truncated = true;
         return false;
     }
     true
 }
 
 /// Renders the full configuration inspection report for `config` to `stdout`.
-fn inspect_with<W: Write>(config: &Config, stdout: &mut W) -> Result<(), PodError> {
+fn inspect_with<W: Write>(config: &Config, simulate: bool, stdout: &mut W) -> Result<(), PodError> {
     let state = build_groups_state(config);
     let scan = targets::list_unreferenced_recipes(&config.recipes.path, &state.referenced_recipes)?;
-    render::write_header_and_settings(config, stdout);
+    render::write_header_and_settings(config, simulate, stdout);
     let (total_recipe_files, unreferenced_files) = match scan {
         Some((total, files)) => (Some(total), files),
         None => (None, Vec::new()),
     };
-    let unreferenced_stems: Vec<&str> = unreferenced_files
-        .iter()
-        .map(|file| file.strip_suffix(RECIPE_EXTENSION).unwrap_or(file.as_str()))
-        .collect();
-    render::write_directories_section(config, total_recipe_files, unreferenced_stems.len(), stdout);
+    render::write_directories_section(config, total_recipe_files, unreferenced_files.len(), stdout);
     render::write_groups_section(&state, stdout);
-    render::write_unreferenced_section(&unreferenced_stems, stdout);
+    render::write_unreferenced_section(&unreferenced_files, stdout);
     render::write_validation_summary(
         &state.missing_recipes,
         &state.invalid_recipes,
-        unreferenced_stems.len(),
+        unreferenced_files.len(),
         stdout,
     );
     Ok(())

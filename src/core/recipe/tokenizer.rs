@@ -12,6 +12,18 @@ use crate::utilities::string;
 /// Initial capacity pre-allocated for parsed `execute` argv tokens.
 const INITIAL_EXEC_TOKENS_CAPACITY: usize = 8;
 
+/// Token collector capturing every parsed argv token up to [`MAX_ARGS_PER_STMT`].
+struct AllTokensSink {
+    current: String,
+    tokens: Vec<String>,
+}
+
+/// Token collector capturing only the executable program token and total argument count.
+struct ProgramOnlySink {
+    count: usize,
+    program: String,
+}
+
 /// Quote state while scanning a command `execute` string into argv tokens.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum QuoteState {
@@ -23,45 +35,52 @@ enum QuoteState {
     UnquotedEscape,
 }
 
-/// Token accumulation mode shared between full argv tokenization and syntax-only validation.
-enum TokenCollector {
-    All {
-        current: String,
-        tokens: Vec<String>,
-    },
-    ProgramOnly {
-        count: usize,
-        program: String,
-    },
+/// Monomorphized token sink shared between full argv tokenization and syntax-only validation.
+trait TokenSink {
+    /// Finalizes the active token if [`MAX_ARGS_PER_STMT`] has not been reached.
+    fn finish_token(&mut self) -> bool;
+
+    /// Returns `true` once [`MAX_ARGS_PER_STMT`] tokens have already been finalized.
+    fn is_full(&self) -> bool;
+
+    /// Appends `character` to the active token when retained by this sink.
+    fn push_char(&mut self, character: char);
 }
 
-impl TokenCollector {
-    /// Finalizes the active token if `MAX_ARGS_PER_STMT` has not been reached.
+impl TokenSink for AllTokensSink {
     fn finish_token(&mut self) -> bool {
-        match self {
-            Self::All { current, tokens } => {
-                if tokens.len() >= MAX_ARGS_PER_STMT {
-                    return false;
-                }
-                tokens.push(mem::take(current));
-                true
-            }
-            Self::ProgramOnly { count, .. } => {
-                if *count >= MAX_ARGS_PER_STMT {
-                    return false;
-                }
-                *count += 1;
-                true
-            }
+        if self.is_full() {
+            return false;
         }
+        self.tokens.push(mem::take(&mut self.current));
+        true
     }
 
-    /// Appends `character` to the active token when collecting all tokens or capturing the program token.
+    fn is_full(&self) -> bool {
+        self.tokens.len() >= MAX_ARGS_PER_STMT
+    }
+
     fn push_char(&mut self, character: char) {
-        match self {
-            Self::All { current, .. } => current.push(character),
-            Self::ProgramOnly { count: 0, program } => program.push(character),
-            Self::ProgramOnly { .. } => {}
+        self.current.push(character);
+    }
+}
+
+impl TokenSink for ProgramOnlySink {
+    fn finish_token(&mut self) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    fn is_full(&self) -> bool {
+        self.count >= MAX_ARGS_PER_STMT
+    }
+
+    fn push_char(&mut self, character: char) {
+        if self.count == 0 {
+            self.program.push(character);
         }
     }
 }
@@ -69,17 +88,11 @@ impl TokenCollector {
 /// Splits `input` into shell-style argv tokens, preserving single-quoted and double-quoted arguments.
 #[must_use]
 pub(crate) fn split_execute_tokens(input: &str) -> Option<Vec<String>> {
-    let mut collector = TokenCollector::All {
+    let mut sink = AllTokensSink {
         current: String::new(),
         tokens: Vec::with_capacity(INITIAL_EXEC_TOKENS_CAPACITY),
     };
-    if !scan_execute(input, &mut collector) {
-        return None;
-    }
-    match collector {
-        TokenCollector::All { tokens, .. } => Some(tokens),
-        TokenCollector::ProgramOnly { .. } => None,
-    }
+    scan_execute(input, &mut sink).then_some(sink.tokens)
 }
 
 /// Validates a `command.execute` string without allocating a `Vec<String>` or argument buffers for tokens after the program name.
@@ -89,32 +102,18 @@ pub(crate) fn validate_execute_syntax(
     line: usize,
 ) -> Result<(), RecipeError> {
     validate_execute_prefix(execute, fallback_token, line)?;
-    let mut collector = TokenCollector::ProgramOnly {
+    let mut sink = ProgramOnlySink {
         count: 0,
         program: String::new(),
     };
-    if !scan_execute(execute, &mut collector) {
+    if !scan_execute(execute, &mut sink) || sink.count == 0 {
         return Err(RecipeError::at_line_or_none(
             RecipeErrorKind::InvalidCommand,
             line,
             fallback_token,
         ));
     }
-    let TokenCollector::ProgramOnly { count, program } = collector else {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidCommand,
-            line,
-            fallback_token,
-        ));
-    };
-    if count == 0 {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidCommand,
-            line,
-            fallback_token,
-        ));
-    }
-    validate_program_token(&program, fallback_token, line)
+    validate_program_token(&sink.program, fallback_token, line)
 }
 
 /// Validates and tokenizes a `command.execute` string, rejecting unclosed quotes, flag prefixes, or invalid program tokens.
@@ -142,96 +141,90 @@ pub(crate) fn validate_execute_tokens(
     Ok(tokens)
 }
 
-/// Scans `input` through the shell-style quote state machine into `collector`.
-fn scan_execute(input: &str, collector: &mut TokenCollector) -> bool {
+/// Scans `input` through the shell-style quote state machine into `sink`.
+fn scan_execute<S: TokenSink>(input: &str, sink: &mut S) -> bool {
     let mut in_token = false;
     let mut state = QuoteState::None;
     for character in input.chars() {
-        if !step_execute_char(character, &mut state, &mut in_token, collector) {
+        if !step_execute_char(character, &mut state, &mut in_token, sink) {
             return false;
         }
     }
     if state != QuoteState::None {
         return false;
     }
-    !in_token || collector.finish_token()
+    !in_token || sink.finish_token()
 }
 
 /// Processes an escaped `character` inside a double-quoted segment.
-fn step_double_escape(character: char, state: &mut QuoteState, collector: &mut TokenCollector) {
+fn step_double_escape<S: TokenSink>(character: char, state: &mut QuoteState, sink: &mut S) {
     if !matches!(character, '"' | '\\' | '$' | '`') {
-        collector.push_char('\\');
+        sink.push_char('\\');
     }
-    collector.push_char(character);
+    sink.push_char(character);
     *state = QuoteState::Double;
 }
 
 /// Processes `character` while inside a double-quoted segment.
-fn step_double_quoted(character: char, state: &mut QuoteState, collector: &mut TokenCollector) {
+fn step_double_quoted<S: TokenSink>(character: char, state: &mut QuoteState, sink: &mut S) {
     match character {
         '"' => *state = QuoteState::None,
         '\\' => *state = QuoteState::DoubleEscape,
-        _ => collector.push_char(character),
+        _ => sink.push_char(character),
     }
 }
 
 /// Advances the quote-aware tokenizer by one `character`, returning `false` if token capacity is exceeded.
-fn step_execute_char(
+fn step_execute_char<S: TokenSink>(
     character: char,
     state: &mut QuoteState,
     in_token: &mut bool,
-    collector: &mut TokenCollector,
+    sink: &mut S,
 ) -> bool {
     match *state {
-        QuoteState::Double => step_double_quoted(character, state, collector),
-        QuoteState::DoubleEscape => step_double_escape(character, state, collector),
-        QuoteState::None => return step_unquoted(character, state, in_token, collector),
+        QuoteState::Double => step_double_quoted(character, state, sink),
+        QuoteState::DoubleEscape => step_double_escape(character, state, sink),
+        QuoteState::None => return step_unquoted(character, state, in_token, sink),
         QuoteState::Single => {
             if character == '\'' {
                 *state = QuoteState::None;
             } else {
-                collector.push_char(character);
+                sink.push_char(character);
             }
         }
         QuoteState::UnquotedEscape => {
-            collector.push_char(character);
+            sink.push_char(character);
             *state = QuoteState::None;
         }
     }
     true
 }
 
-/// Processes `character` while outside of quotes, returning `false` if `MAX_ARGS_PER_STMT` is exceeded.
-fn step_unquoted(
+/// Processes `character` while outside of quotes, returning `false` before allocating a token beyond [`MAX_ARGS_PER_STMT`].
+fn step_unquoted<S: TokenSink>(
     character: char,
     state: &mut QuoteState,
     in_token: &mut bool,
-    collector: &mut TokenCollector,
+    sink: &mut S,
 ) -> bool {
-    match character {
-        '\'' => {
-            *in_token = true;
-            *state = QuoteState::Single;
-        }
-        '"' => {
-            *in_token = true;
-            *state = QuoteState::Double;
-        }
-        '\\' => {
-            *in_token = true;
-            *state = QuoteState::UnquotedEscape;
-        }
-        _ if character.is_whitespace() && *in_token => {
-            if !collector.finish_token() {
+    if character.is_whitespace() {
+        if *in_token {
+            if !sink.finish_token() {
                 return false;
             }
             *in_token = false;
         }
-        _ if character.is_whitespace() => {}
-        _ => {
-            *in_token = true;
-            collector.push_char(character);
-        }
+        return true;
+    }
+    if !*in_token && sink.is_full() {
+        return false;
+    }
+    *in_token = true;
+    match character {
+        '\'' => *state = QuoteState::Single,
+        '"' => *state = QuoteState::Double,
+        '\\' => *state = QuoteState::UnquotedEscape,
+        _ => sink.push_char(character),
     }
     true
 }
@@ -280,6 +273,7 @@ mod tests {
 
     #[test]
     fn validate_execute_syntax_matches_validate_execute_tokens() {
+        let at_limit = format!("sh {}   ", "arg ".repeat(MAX_ARGS_PER_STMT - 1));
         let over_limit = format!("sh {}", "arg ".repeat(MAX_ARGS_PER_STMT));
         let cases = [
             "sh -c 'echo hello world'",
@@ -294,6 +288,7 @@ mod tests {
             "sh -c \"unclosed\\",
             "'' arg",
             "'my script.sh' arg",
+            at_limit.as_str(),
             over_limit.as_str(),
         ];
         for input in cases {
@@ -303,5 +298,7 @@ mod tests {
                 "syntax-only validation must match full tokenization for {input:?}"
             );
         }
+        assert!(validate_execute_tokens(&at_limit, "cmd", 4).is_ok());
+        assert!(validate_execute_tokens(&over_limit, "cmd", 4).is_err());
     }
 }

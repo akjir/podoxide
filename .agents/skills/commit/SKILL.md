@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Commits all open changes after verifying that formatting, tests, and Clippy checks pass (without modifying code), or commits immediately without verification when forced, and optionally pushes to origin. Triggered when the user types `/commit`, `/commit force`, `/commit push`, `/commit <message>`, `/commit force <message>`, or `/commit push <message>`.
+description: Commits all open changes after verifying that formatting, Clippy, tests, and rustdoc checks pass (without modifying code), or commits immediately without verification when forced, and optionally pushes to origin. Triggered when the user types `/commit`, `/commit force`, `/commit push`, `/commit <message>`, `/commit force <message>`, or `/commit push <message>`.
 ---
 
 # Commit Workflow
@@ -9,11 +9,12 @@ Execute this workflow whenever the user invokes `/commit`, `/commit force`, `/co
 
 ## 1. Pre-Commit Verification Gate (`/commit` and `/commit push` only)
 - **Force Bypass (`/commit force` / `/commit force <message>`):** Skip this section completely. Do not run any tests or linter checks; proceed directly to Section 2.
-- **Standard Verification (`/commit` / `/commit push`):** Before staging or committing any changes, verify that the workspace passes all checks:
-  1. **Check Formatting:** Execute `cargo fmt -- --check` and verify zero formatting diffs.
-  2. **Run Test Suite:** Execute `cargo test` and verify that all unit, integration, and doc tests pass.
-  3. **Run Linter & Compiler Checks:** Execute `cargo clippy --all-targets -- -D warnings` and verify zero compiler or Clippy warnings.
-  4. **Abort on Failure (No Code Changes):** If `cargo fmt -- --check`, `cargo test`, or `cargo clippy` fails, stop the workflow immediately. Do NOT edit or fix any files, do NOT stage or commit changes, and do NOT push. Report the failing check or compiler output directly to the user.
+- **Standard Verification (`/commit` / `/commit push`):** Before staging or committing any changes, verify that the workspace passes all CI checks:
+  1. **Check Formatting:** Execute `cargo fmt --all -- --check` and verify zero formatting diffs.
+  2. **Run Linter & Compiler Checks:** Execute `cargo clippy --workspace --all-targets --locked -- -D warnings` and verify zero compiler or Clippy warnings.
+  3. **Run Test Suite:** Execute `cargo test --workspace --locked` and verify that all unit, integration, and doc tests pass.
+  4. **Check Documentation:** Execute `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` and verify zero rustdoc warnings.
+  5. **Abort on Failure (No Code Changes):** If any verification check fails, stop the workflow immediately. Do NOT edit or fix any files, do NOT stage or commit changes, and do NOT push. Report the failing check or compiler output directly to the user.
 
 ## 2. Stage & Commit All Open Changes
 When invoked via `/commit force`, or once all verification checks in Section 1 pass:

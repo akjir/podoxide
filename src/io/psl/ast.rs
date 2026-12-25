@@ -58,14 +58,6 @@ pub struct PslDocument<'a> {
     pub blocks: Vec<PslBlock<'a>>,
 }
 
-impl<'a> PslDocument<'a> {
-    /// Creates an empty PSL document.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 /// Statement appearing inside a PSL block body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PslStatement<'a> {
@@ -105,8 +97,7 @@ mod tests {
         );
         assert_eq!(parent_block.statements[1], PslStatement::Block(child_block));
 
-        let empty_document = PslDocument::new();
-        assert_eq!(empty_document, PslDocument::default());
+        let empty_document = PslDocument::default();
         assert!(empty_document.blocks.is_empty());
         assert_eq!(empty_document.blocks.capacity(), 0);
     }

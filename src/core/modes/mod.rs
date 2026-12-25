@@ -7,6 +7,7 @@ pub mod command;
 pub mod config;
 pub mod connect;
 pub mod default;
+pub(crate) mod help;
 pub mod image;
 pub mod init;
 pub mod logs;
@@ -14,100 +15,112 @@ pub mod recipe;
 pub(crate) mod targets;
 pub(crate) mod update_runner;
 
-use crate::core::context::Context;
-pub use crate::core::context::{
-    CommandAction, ConfigAction, ConnectAction, DefaultAction, ImageAction, InitAction, LogsAction,
-    Mode, ModeAction, RecipeAction,
-};
+use std::io::Write;
+
+use crate::core::context::{Context, ModeAction};
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
 
-/// Dispatches execution to the active mode handler in O(1) time based on `context.action()`.
+/// Dispatches execution to the active mode handler in O(1) time based on `context.action()`,
+/// writing standard output and diagnostics to `stdout` and `stderr`.
 ///
 /// # Workflow
 ///
 /// 1. Match `context.action()` directly across all eight [`ModeAction`] variants in enum
 ///    declaration order.
-/// 2. Invoke the selected mode's `handle(context, action)` entry point (`command::handle`,
-///    `config::handle`, `connect::handle`, `default::handle`, `image::handle`,
-///    `init::handle`, `logs::handle`, or `recipe::handle`) with its typed sub-action enum.
+/// 2. Invoke the selected mode's `handle(context, action, stdout, stderr)` entry point
+///    (`command::handle`, `config::handle`, `connect::handle`, `default::handle`,
+///    `image::handle`, `init::handle`, `logs::handle`, or `recipe::handle`) with its typed
+///    sub-action enum.
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] if the selected mode or action handler fails.
-pub fn dispatch_mode(context: &Context) -> Result<ExecOutcome, PodError> {
+pub fn dispatch_mode<W: Write, E: Write>(
+    context: &Context,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
     match context.action() {
-        ModeAction::Command(action) => command::handle(context, action),
-        ModeAction::Config(action) => config::handle(context, action),
-        ModeAction::Connect(action) => connect::handle(context, action),
-        ModeAction::Default(action) => default::handle(context, action),
-        ModeAction::Image(action) => image::handle(context, action),
-        ModeAction::Init(action) => init::handle(context, action),
-        ModeAction::Logs(action) => logs::handle(context, action),
-        ModeAction::Recipe(action) => recipe::handle(context, action),
+        ModeAction::Command(action) => command::handle(context, action, stdout, stderr),
+        ModeAction::Config(action) => config::handle(context, action, stdout, stderr),
+        ModeAction::Connect(action) => connect::handle(context, action, stdout, stderr),
+        ModeAction::Default(action) => default::handle(context, action, stdout, stderr),
+        ModeAction::Image(action) => image::handle(context, action, stdout, stderr),
+        ModeAction::Init(action) => init::handle(context, action, stdout, stderr),
+        ModeAction::Logs(action) => logs::handle(context, action, stdout, stderr),
+        ModeAction::Recipe(action) => recipe::handle(context, action, stdout, stderr),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use crate::core::cli;
-    use crate::core::config::{Config, DEFAULT_CONFIG_PATH};
+    use crate::core::config::Config;
     use crate::core::context::{
         CommandAction, ConfigAction, ConnectAction, Context, DefaultAction, ImageAction,
         InitAction, LogsAction, ModeAction, RecipeAction,
     };
     use crate::error::{ConfigErrorKind, PodError};
     use crate::io::exec::command::ExecOutcome;
+    use crate::io::system::test_support::write_sample_workspace;
     use super::dispatch_mode;
 
     #[test]
     fn dispatch_mode_handles_all_modes_and_actions() {
-        let invocations: &[&[&str]] = &[
-            &["help"],
-            &["version"],
-            &["create", "recipe"],
-            &["down", "recipe"],
-            &["reload", "recipe"],
-            &["remove", "recipe"],
-            &["restart", "recipe"],
-            &["start", "recipe"],
-            &["stop", "recipe"],
-            &["up", "recipe"],
-            &["update", "recipe"],
-            &["command", "help"],
-            &["command", "list", "recipe"],
-            &["command", "exec", "recipe", "migrate"],
-            &["cmd", "recipe"],
-            &["cmd", "recipe", "1"],
-            &["config", "help"],
-            &["config", "edit"],
-            &["config", "inspect"],
-            &["config", "show"],
-            &["connect", "help"],
-            &["connect", "shell", "recipe/db"],
-            &["image", "help"],
-            &["image", "prune"],
-            &["image", "update", "recipe"],
-            &["init", "--simulate"],
-            &["init", "help"],
-            &["logs", "help"],
-            &["logs", "follow", "recipe/db"],
-            &["logs", "show", "recipe"],
-            &["recipe", "help"],
-            &["recipe", "edit", "recipe"],
-            &["recipe", "inspect", "recipe"],
-            &["recipe", "list"],
-            &["recipe", "show", "recipe"],
+        let (_workspace, config_path) = write_sample_workspace("dispatch_all");
+        let config_flag = format!("--config={}", config_path.display());
+        let invocations: &[(&[&str], bool)] = &[
+            (&["help"], false),
+            (&["version"], false),
+            (&["create", "recipe"], true),
+            (&["down", "recipe"], true),
+            (&["reload", "recipe"], true),
+            (&["remove", "recipe"], true),
+            (&["restart", "recipe"], true),
+            (&["start", "recipe"], true),
+            (&["stop", "recipe"], true),
+            (&["up", "recipe"], true),
+            (&["update", "recipe"], true),
+            (&["command", "help"], false),
+            (&["command", "list", "recipe"], true),
+            (&["command", "exec", "recipe", "migrate"], true),
+            (&["cmd", "recipe"], true),
+            (&["cmd", "recipe", "1"], true),
+            (&["config", "help"], false),
+            (&["config", "edit"], true),
+            (&["config", "inspect"], true),
+            (&["config", "show"], true),
+            (&["connect", "help"], false),
+            (&["connect", "shell", "recipe/db"], true),
+            (&["image", "help"], false),
+            (&["image", "prune"], true),
+            (&["image", "update", "recipe"], true),
+            (&["init", "--simulate"], false),
+            (&["init", "help"], false),
+            (&["logs", "help"], false),
+            (&["logs", "follow", "recipe/db"], true),
+            (&["logs", "show", "recipe"], true),
+            (&["recipe", "help"], false),
+            (&["recipe", "edit", "recipe"], true),
+            (&["recipe", "inspect", "recipe"], true),
+            (&["recipe", "list"], true),
+            (&["recipe", "show", "recipe"], true),
         ];
 
-        for arguments in invocations {
+        for &(arguments, with_config) in invocations {
             let mut context = Context::new();
-            cli::parse_args(&mut context, *arguments).unwrap();
-            context.load_config_if_required().unwrap();
+            let mut full_args: Vec<&str> = Vec::with_capacity(arguments.len() + 1);
+            if with_config {
+                full_args.push(config_flag.as_str());
+            }
+            full_args.extend_from_slice(arguments);
+            cli::parse_args(&mut context, full_args).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            context.load_config_if_required_with(&mut stderr).unwrap();
             assert_eq!(
-                dispatch_mode(&context).unwrap(),
+                dispatch_mode(&context, &mut stdout, &mut stderr).unwrap(),
                 ExecOutcome::Succeeded,
                 "expected dispatch_mode to succeed for {arguments:?}"
             );
@@ -117,11 +130,15 @@ mod tests {
         let mut status_context = Context::new();
         cli::parse_args(
             &mut status_context,
-            ["status", "unregistered_status_target"],
+            [config_flag.as_str(), "status", "unregistered_status_target"],
         )
         .unwrap();
-        status_context.load_config_if_required().unwrap();
-        let status_error = dispatch_mode(&status_context).unwrap_err();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        status_context
+            .load_config_if_required_with(&mut stderr)
+            .unwrap();
+        let status_error = dispatch_mode(&status_context, &mut stdout, &mut stderr).unwrap_err();
         assert!(matches!(
             status_error,
             PodError::Config(ref error) if error.kind == ConfigErrorKind::RecipeNotFound
@@ -130,7 +147,8 @@ mod tests {
 
     #[test]
     fn dispatch_mode_routes_all_typed_mode_actions() {
-        let root_config = Config::load(Path::new(DEFAULT_CONFIG_PATH)).unwrap();
+        let (_workspace, config_path) = write_sample_workspace("dispatch_typed");
+        let sample_config = Config::load(&config_path).unwrap();
         let valid_actions = [
             ModeAction::Command(CommandAction::Exec),
             ModeAction::Command(CommandAction::Help),
@@ -170,14 +188,16 @@ mod tests {
 
         for action in valid_actions {
             let mut context = Context::new();
-            context.config = root_config.clone();
+            context.config = sample_config.clone();
             context.action = action;
             if action == ModeAction::Init(InitAction::Create) {
                 context.flags.set_simulate(true);
             }
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             if action == ModeAction::Default(DefaultAction::Status) {
                 context.parameters = vec![String::from("unregistered_status_target")];
-                let error = dispatch_mode(&context).unwrap_err();
+                let error = dispatch_mode(&context, &mut stdout, &mut stderr).unwrap_err();
                 assert!(matches!(
                     error,
                     PodError::Config(ref config_error)
@@ -193,118 +213,9 @@ mod tests {
                 vec![String::from("recipe")]
             };
             assert_eq!(
-                dispatch_mode(&context).unwrap(),
+                dispatch_mode(&context, &mut stdout, &mut stderr).unwrap(),
                 ExecOutcome::Succeeded,
                 "expected dispatch_mode to succeed for {action:?}"
-            );
-        }
-    }
-
-    struct HelpScreenSpec {
-        alias: Option<&'static str>,
-        mode_title: Option<&'static str>,
-        name: &'static str,
-        render: fn(&mut Vec<u8>),
-    }
-
-    #[test]
-    fn all_eight_help_screens_follow_consistent_layout() {
-        let screens = [
-            HelpScreenSpec {
-                alias: None,
-                mode_title: None,
-                name: "default",
-                render: super::default::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("cmd"),
-                mode_title: Some("Command Mode"),
-                name: "command",
-                render: super::command::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("cfg"),
-                mode_title: Some("Config Mode"),
-                name: "config",
-                render: super::config::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("con"),
-                mode_title: Some("Connect Mode"),
-                name: "connect",
-                render: super::connect::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("img"),
-                mode_title: Some("Image Mode"),
-                name: "image",
-                render: super::image::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: None,
-                mode_title: Some("Init Mode"),
-                name: "init",
-                render: super::init::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("log"),
-                mode_title: Some("Logs Mode"),
-                name: "logs",
-                render: super::logs::help::write_help,
-            },
-            HelpScreenSpec {
-                alias: Some("rec"),
-                mode_title: Some("Recipe Mode"),
-                name: "recipe",
-                render: super::recipe::help::write_help,
-            },
-        ];
-
-        for screen in screens {
-            let mut buffer = Vec::new();
-            (screen.render)(&mut buffer);
-            let output = String::from_utf8(buffer).unwrap();
-            let name = screen.name;
-
-            if let Some(title) = screen.mode_title {
-                assert!(
-                    output.contains(&format!(" - {title}\n")),
-                    "{name} help missing mode title {title:?}"
-                );
-            } else {
-                assert!(
-                    !output.lines().next().unwrap_or_default().contains(" - "),
-                    "default help header must not contain mode suffix"
-                );
-            }
-            if let Some(short) = screen.alias {
-                assert!(
-                    output.contains(&format!("Alias: {short}\n")),
-                    "{name} help missing Alias: {short}"
-                );
-            } else {
-                assert!(
-                    !output.contains("Alias:"),
-                    "{name} help must not declare Alias:"
-                );
-            }
-            assert!(
-                output.contains("Usage: pods "),
-                "{name} help missing Usage: line"
-            );
-            assert!(
-                output.contains("  help               display this help and exit\n"),
-                "{name} help missing standardized help wording"
-            );
-            let actions_pos = output.find("ACTIONS:\n").expect("ACTIONS section");
-            let options_pos = output.find("OPTIONS:\n").expect("OPTIONS section");
-            assert!(
-                actions_pos < options_pos,
-                "{name} help must place ACTIONS: before OPTIONS:"
-            );
-            assert!(
-                !output.lines().any(|line| line.ends_with(' ')),
-                "{name} help must not contain trailing spaces"
             );
         }
     }

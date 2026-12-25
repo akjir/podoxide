@@ -7,18 +7,20 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::{self as unix_fs, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::PodError;
 use crate::io::psl::MAX_FILE_BYTES;
+use crate::io::system::test_support::{BrokenPipeWriter, TestTempDir};
 use crate::utilities::path;
 use super::{
-    INITIAL_FILE_CAPACITY, MAX_DIRECTORY_ENTRIES, TestTempDir, collect_matching_entry,
-    directory_exists, ensure_writable_target, file_exists, get_absolute_path, io_path_error,
-    list_directory, read_bounded_utf8, read_file, write_file, write_file_exclusive,
-    write_file_nofollow,
+    DirEntryItem, MAX_DIRECTORY_ENTRIES, TargetEntryKind, classify_target_entry,
+    collect_matching_entry, directory_exists, get_absolute_path, io_path_error,
+    list_completion_entries, list_directory, read_bounded_utf8, read_file, write_file,
+    write_file_exclusive, write_file_nofollow,
 };
 
 #[test]
@@ -32,15 +34,84 @@ fn directory_and_file_existence_and_path_forwarding() {
     assert!(!directory_exists(Path::new("")));
     assert!(!directory_exists(&temp_dir.join("missing_dir")));
 
-    assert!(file_exists(&file_path));
-    assert!(!file_exists(&temp_dir));
-    assert!(!file_exists(Path::new("")));
-    assert!(!file_exists(&temp_dir.join("missing.pod")));
-    assert!(!file_exists(Path::new("/dev/null")));
+    assert_eq!(
+        classify_target_entry(&file_path).unwrap(),
+        TargetEntryKind::RegularFile
+    );
+    assert_eq!(
+        classify_target_entry(&temp_dir).unwrap(),
+        TargetEntryKind::Directory
+    );
+    assert!(classify_target_entry(Path::new("")).is_err());
+    assert_eq!(
+        classify_target_entry(&temp_dir.join("missing.pod")).unwrap(),
+        TargetEntryKind::Missing
+    );
+    assert_eq!(
+        classify_target_entry(Path::new("/dev/null")).unwrap(),
+        TargetEntryKind::SymlinkOrSpecial
+    );
 
     let abs = get_absolute_path(&file_path);
     assert!(abs.is_absolute());
     assert!(abs.ends_with("sample.pod"));
+}
+
+#[test]
+fn list_completion_entries_handles_dirs_symlinks_specials_and_stemless_files() {
+    let temp_dir = TestTempDir::new("fs_completion_entries");
+    let sub_dir = temp_dir.join("configs");
+    let external_dir = temp_dir.join("external_target");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::create_dir_all(&external_dir).unwrap();
+    write_file(&temp_dir.join("staging.conf"), "general {}\n").unwrap();
+    write_file(&temp_dir.join(".conf"), "stemless\n").unwrap();
+    write_file(&temp_dir.join("..conf"), "dotonly\n").unwrap();
+    write_file(&temp_dir.join("notes.txt"), "ignored\n").unwrap();
+    write_file(&external_dir.join("linked_src.conf"), "general {}\n").unwrap();
+
+    unix_fs::symlink(
+        external_dir.join("linked_src.conf"),
+        temp_dir.join("linked.conf"),
+    )
+    .unwrap();
+    unix_fs::symlink(&external_dir, temp_dir.join("dir_link")).unwrap();
+    unix_fs::symlink(
+        temp_dir.join("missing.conf"),
+        temp_dir.join("dangling.conf"),
+    )
+    .unwrap();
+    let _socket = UnixListener::bind(temp_dir.join("sock.conf")).unwrap();
+
+    let mut entries = list_completion_entries(&temp_dir, ".conf");
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    assert_eq!(
+        entries,
+        vec![
+            DirEntryItem {
+                is_dir: true,
+                name: String::from("configs"),
+            },
+            DirEntryItem {
+                is_dir: true,
+                name: String::from("dir_link"),
+            },
+            DirEntryItem {
+                is_dir: true,
+                name: String::from("external_target"),
+            },
+            DirEntryItem {
+                is_dir: false,
+                name: String::from("linked.conf"),
+            },
+            DirEntryItem {
+                is_dir: false,
+                name: String::from("staging.conf"),
+            },
+        ]
+    );
+
+    assert!(list_completion_entries(&temp_dir.join("nonexistent"), ".conf").is_empty());
 }
 
 #[test]
@@ -169,16 +240,19 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
         dangling_excl_err,
         PodError::Io(ref error) if error.kind() == io::ErrorKind::AlreadyExists
     ));
-    assert!(!file_exists(&dangling_target));
+    assert!(!dangling_target.exists());
     assert!(write_file(&dangling_link, "overwrite").is_err());
     assert!(write_file_nofollow(&dangling_link, "overwrite").is_err());
-    assert!(!file_exists(&dangling_target));
+    assert!(!dangling_target.exists());
 
     let protected_target = temp_dir.join("protected.conf");
     write_file(&protected_target, "safe").unwrap();
     let active_link = temp_dir.join("active_link.conf");
     unix_fs::symlink(&protected_target, &active_link).unwrap();
-    assert!(ensure_writable_target(&active_link).is_err());
+    assert_eq!(
+        classify_target_entry(&active_link).unwrap(),
+        TargetEntryKind::SymlinkOrSpecial
+    );
     assert!(write_file(&active_link, "overwrite").is_err());
     assert!(write_file_nofollow(&active_link, "overwrite").is_err());
     assert!(matches!(
@@ -187,19 +261,10 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
     ));
     assert_eq!(read_file(&protected_target).unwrap(), "safe");
 
-    struct FailingWriter;
-    impl io::Write for FailingWriter {
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("simulated ENOSPC"))
-        }
-    }
     let partial_target = temp_dir.join("partial_exclusive.pod");
     fs::write(&partial_target, "").unwrap();
     assert!(
-        super::write_all_or_remove(FailingWriter, &partial_target, &partial_target, "data")
+        super::write_all_or_remove(BrokenPipeWriter, &partial_target, &partial_target, "data")
             .is_err()
     );
     assert!(
@@ -211,16 +276,19 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
         Path::new(""),
         Path::new("."),
         Path::new(".."),
-        &temp_dir,
         &temp_dir.join("missing_parent/pods.conf"),
         &temp_dir.join("new_target.conf/"),
         &temp_dir.join("new_target.conf/."),
         &temp_dir.join("new_target.conf/.."),
     ] {
-        assert!(ensure_writable_target(invalid).is_err());
+        assert!(classify_target_entry(invalid).is_err());
     }
+    assert_eq!(
+        classify_target_entry(&temp_dir).unwrap(),
+        TargetEntryKind::Directory
+    );
     let missing_parent_err =
-        ensure_writable_target(&temp_dir.join("missing_parent/pods.conf")).unwrap_err();
+        classify_target_entry(&temp_dir.join("missing_parent/pods.conf")).unwrap_err();
     let missing_parent_text = missing_parent_err.to_string();
     assert!(
         missing_parent_text.contains("parent directory '")
@@ -229,12 +297,18 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
         "missing parent error must use lowercase without '!': {missing_parent_text}"
     );
     assert!(write_file_exclusive(Path::new(""), "x").is_err());
-    assert!(ensure_writable_target(&temp_dir.join("new_target.conf")).is_ok());
+    assert_eq!(
+        classify_target_entry(&temp_dir.join("new_target.conf")).unwrap(),
+        TargetEntryKind::Missing
+    );
 
     let write_only = temp_dir.join("write_only.conf");
     write_file(&write_only, "secret").unwrap();
     fs::set_permissions(&write_only, fs::Permissions::from_mode(0o200)).unwrap();
-    assert!(file_exists(&write_only));
+    assert_eq!(
+        classify_target_entry(&write_only).unwrap(),
+        TargetEntryKind::RegularFile
+    );
     fs::set_permissions(&write_only, fs::Permissions::from_mode(0o600)).unwrap();
 
     let fifo_path = temp_dir.join("nonblocking.fifo");
@@ -245,6 +319,17 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
         fifo_err,
         PodError::Io(ref error) if error.kind() == io::ErrorKind::InvalidInput
     ));
+
+    let socket_path = temp_dir.join("service.sock");
+    let _socket_listener = UnixListener::bind(&socket_path).unwrap();
+    let socket_error = read_file(&socket_path).unwrap_err();
+    assert!(
+        matches!(
+            socket_error,
+            PodError::Io(ref error) if error.kind() == io::ErrorKind::InvalidInput
+        ),
+        "Unix socket must return InvalidInput, got: {socket_error:?}"
+    );
 
     assert!(read_file(Path::new("/dev/null")).is_err());
     assert!(read_file(Path::new("/dev/zero")).is_err());
@@ -273,7 +358,7 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
     let straddling_err = read_bounded_utf8(
         Path::new("straddling.pod"),
         Cursor::new(straddling_utf8),
-        INITIAL_FILE_CAPACITY,
+        256,
     )
     .unwrap_err();
     assert!(
@@ -287,12 +372,9 @@ fn read_write_exclusive_nofollow_nonblock_and_error_source_preservation() {
         straddling_err.to_string().contains("straddling.pod"),
         "oversized read_bounded_utf8 error must include file path, got: {straddling_err}"
     );
-    let bounded_invalid_err = read_bounded_utf8(
-        Path::new("invalid.pod"),
-        Cursor::new(vec![0xFF, 0xFE]),
-        INITIAL_FILE_CAPACITY,
-    )
-    .unwrap_err();
+    let bounded_invalid_err =
+        read_bounded_utf8(Path::new("invalid.pod"), Cursor::new(vec![0xFF, 0xFE]), 256)
+            .unwrap_err();
     assert!(matches!(
         bounded_invalid_err,
         PodError::Io(ref error) if error.kind() == io::ErrorKind::InvalidData

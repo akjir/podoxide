@@ -289,7 +289,7 @@ pods [OPTIONS] <action> [TARGETS...]
 | `create <target...>`  | Create the pod and its containers in deterministic top-to-bottom order without starting them.                |
 | `down <target...>`    | Stop all containers in reverse bottom-to-top order and remove the containers and the pod (`stop` + `remove`). |
 | `help`                | Display command-line syntax, modes, options, and actions for the default mode.                               |
-| `reload <target...>`  | Tear down and rebuild the pod from the `.pod` recipe to apply configuration changes (`down` + `up`).         |
+| `reload <target...>`  | Tear down existing resources (skipping absent pods or containers and aborting if removing an existing resource fails) and rebuild from the `.pod` recipe (`down` + `up`). |
 | `remove <target...>`  | Remove all containers in reverse bottom-to-top order and remove the pod without stopping them first.         |
 | `restart <target...>` | Stop and start an existing pod and its containers (`stop` + `start`) without removing or recreating them.    |
 | `start <target...>`   | Start an existing stopped pod and its containers in top-to-bottom order without recreating them.             |
@@ -360,7 +360,7 @@ pods --config=staging --debug reload example-app
 
 ## Logs Mode (`log`)
 
-The `logs` (`log`) mode fetches or streams container logs for a recipe's pod or a single container within that pod via `podman pod logs`. Colored output (`--color`) is enabled automatically when stdout is a TTY (or in simulate mode) unless the `NO_COLOR` environment variable is set to a non-empty value (empty `NO_COLOR` values are ignored).
+The `logs` (`log`) mode fetches or streams container logs for a recipe's pod or a single container within that pod via `podman pod logs`. Colored output (`--color`) is enabled automatically in simulate mode, or when stdout is a TTY and the `NO_COLOR` environment variable is unset or empty.
 
 ```bash
 pods logs [OPTIONS] [ACTION] <recipe>[/<container>]
@@ -665,7 +665,7 @@ pods --debug image prune --all --simulate
 
 ## Init Mode
 
-The `init` mode initializes a workspace in the current working directory by creating `recipe.pod` and `pods.conf`. It bypasses configuration loading and the Podman version check, and rejects `--config`. If a target file already exists, `pods init` logs a warning and skips overwriting it; if a directory with the same name exists, `pods init` aborts with an error.
+The `init` mode initializes a workspace in the current working directory by creating `recipe.pod` and `pods.conf`. It bypasses configuration loading and the Podman version check, and rejects `--config`. If a target file already exists, `pods init` logs a warning and skips overwriting it; if a directory or symlink exists at either target, or writing `pods.conf` fails after creating `recipe.pod`, `pods init` aborts with an error and rolls back newly created files.
 
 ```bash
 pods init [OPTIONS] [ACTION]

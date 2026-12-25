@@ -5,11 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::log;
 use crate::error::{ConfigError, ConfigErrorKind, PodError};
+use crate::io::log;
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::string;
 use super::{Config, MAX_GROUP_EXPANSION_DEPTH};
+
+/// Estimated byte length per target entry when pre-allocating bounded debug log lines.
+const ESTIMATED_TARGET_ENTRY_BYTES: usize = 16;
 
 /// Depth-bounded DFS validator verifying acyclicity and [`MAX_GROUP_EXPANSION_DEPTH`] across groups.
 struct GroupDepthValidator<'a> {
@@ -136,17 +139,32 @@ pub(super) fn expand_targets<'a>(
         return Ok(Vec::new());
     }
     if log::is_debug_enabled() {
-        log::debug(&format!("Targets   - {}", targets.join(" ")));
+        log_bounded_targets("Targets   - ", targets);
     }
     let capacity = collection::bounded_capacity(targets.len(), MAX_COLLECTION_PREALLOC);
     let mut expander = TargetExpander::with_capacity(capacity);
+    let mut bare_target_count = 0_usize;
+    for target in targets {
+        if !target.starts_with('@') {
+            bare_target_count += 1;
+            if bare_target_count > 1 {
+                break;
+            }
+        }
+    }
+    let known_recipes = (bare_target_count > 1).then(|| get_recipes(config));
 
     for target in targets {
-        expand_single_target(config, target.as_str(), &mut expander)?;
+        expand_single_target(
+            config,
+            target.as_str(),
+            known_recipes.as_ref(),
+            &mut expander,
+        )?;
     }
 
     if log::is_debug_enabled() && !expander.collected.is_empty() {
-        log::debug(&format!("Untangled - {}", expander.collected.join(" ")));
+        log_bounded_targets("Untangled - ", &expander.collected);
     }
     Ok(expander.collected)
 }
@@ -270,13 +288,18 @@ fn expand_single_group_entry<'a>(
 fn expand_single_target<'a>(
     config: &'a Config,
     target: &'a str,
+    known_recipes: Option<&BTreeSet<&'a str>>,
     expander: &mut TargetExpander<'a>,
 ) -> Result<(), ConfigError> {
     if let Some(group_name) = target.strip_prefix('@') {
         expand_group_target(config, target, group_name, expander)?;
         return Ok(());
     }
-    if !has_recipe(config, target) {
+    let is_registered = match known_recipes {
+        Some(recipes) => recipes.contains(target),
+        None => has_recipe(config, target),
+    };
+    if !is_registered {
         return Err(ConfigError::without_line(
             ConfigErrorKind::RecipeNotFound,
             target,
@@ -290,4 +313,29 @@ fn expand_single_target<'a>(
 #[must_use]
 fn group_contains_recipe(entries: &[String], recipe_name: &str) -> bool {
     entries.iter().any(|entry| entry == recipe_name)
+}
+
+/// Emits a debug line with `prefix` followed by space-separated `targets`, bounded to [`log::MAX_LOG_MESSAGE_BYTES`].
+fn log_bounded_targets(prefix: &str, targets: &[String]) {
+    let mut line = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add(targets.len().saturating_mul(ESTIMATED_TARGET_ENTRY_BYTES))
+            .min(log::MAX_LOG_MESSAGE_BYTES),
+    );
+    line.push_str(string::clamp_utf8_prefix(
+        prefix,
+        log::MAX_LOG_MESSAGE_BYTES,
+    ));
+    for (index, target) in targets.iter().enumerate() {
+        if line.len() >= log::MAX_LOG_MESSAGE_BYTES {
+            break;
+        }
+        if index > 0 {
+            line.push(' ');
+        }
+        let remaining = log::MAX_LOG_MESSAGE_BYTES.saturating_sub(line.len());
+        line.push_str(string::clamp_utf8_prefix(target, remaining));
+    }
+    log::debug(&line);
 }

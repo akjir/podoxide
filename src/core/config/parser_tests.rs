@@ -8,7 +8,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::error::{ConfigErrorKind, MAX_ERROR_TOKEN_BYTES, PodError, PslErrorKind};
+use crate::error::{ConfigErrorKind, PodError, PslErrorKind};
+use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
 use super::{Config, DEFAULT_RECIPES_PATH, MAX_GROUP_EXPANSION_DEPTH, PodsConfig, RecipesConfig};
 
 fn assert_config_error(input: &str, expected_kind: ConfigErrorKind) {
@@ -35,14 +36,14 @@ recipes {
     let config = Config::from_str(minimal).unwrap();
     assert_eq!(config.editor, "");
     assert!(config.simulate);
-    assert_eq!(config.pods, PodsConfig::new());
+    assert_eq!(config.pods, PodsConfig::default());
     assert_eq!(config.recipes.path, PathBuf::from(DEFAULT_RECIPES_PATH));
     assert_eq!(
         config.recipes.groups.get("default"),
         Some(&vec![String::from("example-app")])
     );
     assert_eq!(
-        RecipesConfig::new().path,
+        RecipesConfig::default().path,
         PathBuf::from(DEFAULT_RECIPES_PATH)
     );
 }
@@ -119,7 +120,7 @@ recipes {
         "\"/var/pods \"",
         "/",
         "///",
-        "/var/pods/\u{202E}evil",
+        "\"/var/pods/\u{202E}evil\"",
     ] {
         let pods_input = format!(
             "pods {{\n    path {malicious_path}\n}}\nrecipes {{\n    groups {{\n        all app\n    }}\n}}"
@@ -152,7 +153,7 @@ recipes {
         "./evil",
         "sub/vim",
         "/usr/bin/../../etc/passwd",
-        "/usr/bin/\u{202E}miv",
+        "\"/usr/bin/\u{202E}miv\"",
     ] {
         let editor_input = format!(
             "general {{\n    editor {malicious_editor}\n}}\nrecipes {{\n    groups {{\n        all app\n    }}\n}}"

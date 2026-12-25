@@ -4,11 +4,10 @@
 //! Command-line argument parsing and validation error types.
 
 use std::error::Error;
-use std::fmt::{self, Display, Formatter, Write};
+use std::fmt::{self, Display, Formatter};
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
-use crate::error::diagnostic;
-use crate::utilities::string;
+use crate::utilities::string::{self, MAX_ERROR_TOKEN_BYTES};
+use super::diagnostic;
 
 /// Command-line argument parsing or validation error.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,13 +41,13 @@ impl CliError {
 
 impl Display for CliError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.kind)?;
-        if let Some(argument) = &self.argument {
-            formatter.write_str(": '")?;
-            diagnostic::write_sanitized_token(formatter, argument)?;
-            formatter.write_char('\'')?;
-        }
-        Ok(())
+        diagnostic::write_structured_error(
+            formatter,
+            None,
+            &self.kind,
+            self.argument.as_deref(),
+            None,
+        )
     }
 }
 
@@ -99,7 +98,8 @@ impl Display for CliErrorKind {
 
 #[cfg(test)]
 mod tests {
-    use crate::error::{MAX_ERROR_TOKEN_BYTES, PodError};
+    use crate::error::PodError;
+    use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
     use super::{CliError, CliErrorKind};
 
     #[test]

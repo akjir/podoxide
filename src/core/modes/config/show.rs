@@ -3,15 +3,15 @@
 
 //! Handler for `pods config show`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::config::Config;
 use crate::core::context::Context;
-use crate::core::log;
 use crate::error::PodError;
+use crate::io::log;
 
 /// Reads the active `pods.conf` file and outputs its raw contents prefixed with 1-based line
-/// numbers.
+/// numbers to `stdout`.
 ///
 /// # Workflow
 ///
@@ -21,13 +21,8 @@ use crate::error::PodError;
 /// # Errors
 ///
 /// Returns [`PodError`] if reading the configuration file from disk fails.
-pub fn handle(context: &Context) -> Result<(), PodError> {
-    show_with(&context.config, &mut io::stdout().lock())
-}
-
-/// Reads `config.path` from disk and writes numbered lines to `stdout`.
-fn show_with<W: Write>(config: &Config, stdout: &mut W) -> Result<(), PodError> {
-    let content = Config::read_file(&config.path)?;
+pub fn handle<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
+    let content = Config::read_file(&context.config.path)?;
     log::write_numbered_lines(stdout, &content);
     Ok(())
 }
@@ -37,8 +32,9 @@ mod tests {
     use crate::core::config::Config;
     use crate::core::context::Context;
     use crate::error::{ConfigErrorKind, PodError};
-    use crate::io::system::fs::{self, TestTempDir};
-    use super::{handle, show_with};
+    use crate::io::system::fs;
+    use crate::io::system::test_support::TestTempDir;
+    use super::handle;
 
     #[test]
     fn show_with_outputs_numbered_lines_and_rejects_missing_file() {
@@ -50,24 +46,21 @@ mod tests {
         )
         .unwrap();
 
-        let mut config = Config::new();
-        config.path = config_path;
+        let mut context = Context::new();
+        context.config = Config::new();
+        context.config.path = config_path;
 
         let mut stdout = Vec::new();
-        show_with(&config, &mut stdout).unwrap();
+        handle(&context, &mut stdout).unwrap();
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "  1: general {\n  2:     editor vim\n  3:     simulate false\n  4: }\n"
         );
 
-        let mut context = Context::new();
-        context.config = config;
-        assert!(handle(&context).is_ok());
-
-        let mut missing_config = Config::new();
-        missing_config.path = temp_dir.join("nonexistent.conf");
+        let mut missing_context = Context::new();
+        missing_context.config.path = temp_dir.join("nonexistent.conf");
         let mut error_out = Vec::new();
-        let error = show_with(&missing_config, &mut error_out).unwrap_err();
+        let error = handle(&missing_context, &mut error_out).unwrap_err();
         match error {
             PodError::Config(config_error) => {
                 assert_eq!(config_error.kind, ConfigErrorKind::NotFound);
@@ -77,10 +70,10 @@ mod tests {
 
         let broken_path = temp_dir.join("broken.conf");
         fs::write_file(&broken_path, "general {{{ broken\nsecond line\n").unwrap();
-        let mut broken_config = Config::new();
-        broken_config.path = broken_path;
+        let mut broken_context = Context::new();
+        broken_context.config.path = broken_path;
         let mut broken_stdout = Vec::new();
-        show_with(&broken_config, &mut broken_stdout).unwrap();
+        handle(&broken_context, &mut broken_stdout).unwrap();
         assert_eq!(
             String::from_utf8(broken_stdout).unwrap(),
             "  1: general {{{ broken\n  2: second line\n"

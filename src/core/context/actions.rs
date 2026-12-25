@@ -8,15 +8,26 @@ use std::str::FromStr;
 
 use crate::error::{CliError, CliErrorKind};
 
-/// Implements [`Display`] and [`FromStr`] for a CLI action enumeration.
+/// Implements canonical labels, [`Display`], and [`FromStr`] for a CLI action enumeration.
 macro_rules! impl_action_traits {
     ($type:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        impl $type {
+            /// All valid action variants for this mode in canonical alphabetical order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Returns the canonical lowercase CLI keyword for this action.
+            #[inline]
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
         impl Display for $type {
             fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                let label = match self {
-                    $(Self::$variant => $label,)+
-                };
-                formatter.write_str(label)
+                formatter.write_str(self.as_str())
             }
         }
 
@@ -176,9 +187,38 @@ pub enum Mode {
     Recipe,
 }
 
-impl Display for Mode {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let label = match self {
+impl Mode {
+    /// All explicitly named non-default CLI modes in canonical alphabetical order.
+    pub const ALL_NAMED: &'static [Self] = &[
+        Self::Command,
+        Self::Config,
+        Self::Connect,
+        Self::Image,
+        Self::Init,
+        Self::Logs,
+        Self::Recipe,
+    ];
+
+    /// Returns the optional 3-letter CLI alias for this mode.
+    #[inline]
+    #[must_use]
+    pub const fn alias(self) -> Option<&'static str> {
+        match self {
+            Self::Command => Some("cmd"),
+            Self::Config => Some("cfg"),
+            Self::Connect => Some("con"),
+            Self::Default | Self::Init => None,
+            Self::Image => Some("img"),
+            Self::Logs => Some("log"),
+            Self::Recipe => Some("rec"),
+        }
+    }
+
+    /// Returns the canonical lowercase CLI name for this mode.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Command => "command",
             Self::Config => "config",
             Self::Connect => "connect",
@@ -187,8 +227,13 @@ impl Display for Mode {
             Self::Init => "init",
             Self::Logs => "logs",
             Self::Recipe => "recipe",
-        };
-        formatter.write_str(label)
+        }
+    }
+}
+
+impl Display for Mode {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 

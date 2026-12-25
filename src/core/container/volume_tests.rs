@@ -3,20 +3,19 @@
 
 //! Unit tests for container volume formatting, host path resolution, and option token splitting in [`super`].
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use crate::error::RecipeErrorKind;
-use crate::utilities::collection::append_option_tokens;
-use super::volume::resolve_host_volume_path;
-use super::{VolumeMount, format_volume_mount};
+use crate::utilities::option;
+use super::VolumeMount;
+use super::volume::{HostVolumeParts, format_volume_mount, resolve_host_volume_parts};
 
 #[test]
 fn container_volume_formatting_and_options() {
     let pod_path = Path::new("/my_pod_path");
     assert!(matches!(
-        resolve_host_volume_path("/absolute/path", pod_path, 1, "app").unwrap(),
-        Cow::Borrowed("/absolute/path")
+        resolve_host_volume_parts("/absolute/path", pod_path, 1, "app").unwrap(),
+        HostVolumeParts::Absolute("/absolute/path")
     ));
     for (raw_host, base, expected) in [
         ("data", "pods", "./pods/data"),
@@ -28,11 +27,10 @@ fn container_volume_formatting_and_options() {
         (".//.", "/my_pod_path", "/my_pod_path"),
         (".//", "/my_pod_path", "/my_pod_path"),
     ] {
-        assert_eq!(
-            resolve_host_volume_path(raw_host, Path::new(base), 1, "app").unwrap(),
-            Cow::Owned::<str>(String::from(expected)),
-            "host={raw_host}, base={base}"
-        );
+        let parts = resolve_host_volume_parts(raw_host, Path::new(base), 1, "app").unwrap();
+        let mut rendered = String::new();
+        assert!(parts.append_to(&mut rendered));
+        assert_eq!(rendered, expected, "host={raw_host}, base={base}");
     }
 
     let cases = [
@@ -131,16 +129,14 @@ fn container_volume_formatting_and_options() {
         assert_eq!(error.line, Some(9));
     }
 
+    let raw_options = [
+        String::from("--unknown thing"),
+        String::from("  --trimmed flag  "),
+        String::from("--another"),
+        String::from("unknown value"),
+    ];
     let mut options = Vec::new();
-    append_option_tokens(
-        &mut options,
-        &[
-            String::from("--unknown thing"),
-            String::from("  --trimmed flag  "),
-            String::from("--another"),
-            String::from("unknown value"),
-        ],
-    );
+    option::append_option_tokens(&mut options, &raw_options);
     assert_eq!(
         options,
         vec![

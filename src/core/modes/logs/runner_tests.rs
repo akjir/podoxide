@@ -7,8 +7,9 @@ use crate::core::config::Config;
 use crate::core::context::{Context, Flags};
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::system::fs::{self, TestTempDir};
-use super::execute_logs_with;
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
+use super::{LogStreamMode, execute_logs};
 
 const COMMANDS_RECIPE_PSL: &str = "\
 pod cmd_pod {
@@ -54,7 +55,13 @@ fn assert_invalid_flag_rejected(context: &Context, flags: Flags) {
     local_context.flags = flags;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let error = execute_logs_with(&local_context, false, &mut stdout, &mut stderr).unwrap_err();
+    let error = execute_logs(
+        &local_context,
+        LogStreamMode::Show,
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap_err();
     match error {
         PodError::Cli(cli_error) => {
             assert_eq!(cli_error.kind, CliErrorKind::InvalidFlagValue);
@@ -107,7 +114,8 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    let missing_error = execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+    let missing_error =
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match missing_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
         other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
@@ -117,7 +125,8 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
         String::from("recipe_011_simple_container"),
         String::from("recipe_006_commands"),
     ];
-    let extra_error = execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+    let extra_error =
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match extra_error {
         PodError::Cli(cli_error) => {
             assert_eq!(cli_error.kind, CliErrorKind::TooManyArguments);
@@ -140,7 +149,8 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
         "../recipe_006_commands",
     ] {
         context.parameters = vec![String::from(invalid_target)];
-        let error = execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+        let error =
+            execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
         match error {
             PodError::Cli(cli_error) => {
                 assert_eq!(cli_error.kind, CliErrorKind::InvalidTarget);
@@ -154,7 +164,7 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
     // Unregistered recipe on disk is rejected with ConfigErrorKind::RecipeNotFound.
     context.parameters = vec![String::from("unregistered")];
     let unregistered_err =
-        execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match unregistered_err {
         PodError::Config(config_error) => {
             assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -165,7 +175,7 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
     // Registered recipe missing its `.pod` file fails with RecipeErrorKind::NotFound.
     context.parameters = vec![String::from("missing_recipe")];
     let not_found_recipe =
-        execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match not_found_recipe {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::NotFound);
@@ -191,7 +201,8 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
     }
 
     context.parameters = vec![String::from("recipe_002_invalid")];
-    let invalid_recipe = execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+    let invalid_recipe =
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match invalid_recipe {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::MissingPodRegistry);
@@ -201,7 +212,7 @@ fn execute_logs_with_rejects_invalid_targets_flags_unregistered_and_invalid_reci
 
     context.parameters = vec![String::from("recipe_006_commands/missing")];
     let not_found_container =
-        execute_logs_with(&context, false, &mut stdout, &mut stderr).unwrap_err();
+        execute_logs(&context, LogStreamMode::Show, &mut stdout, &mut stderr).unwrap_err();
     match not_found_container {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
@@ -222,62 +233,62 @@ fn execute_logs_with_simulates_show_follow_options_and_container_filters() {
 
     let cases = [
         (
-            false,
+            LogStreamMode::Show,
             Flags::new(),
             "recipe_011_simple_container",
             "Execute log command:\npodman pod logs -n --color simple_container\n",
         ),
         (
-            true,
+            LogStreamMode::Follow,
             Flags::new(),
             "recipe_011_simple_container",
             "Execute log command:\npodman pod logs -n --color -f simple_container\n",
         ),
         (
-            false,
+            LogStreamMode::Show,
             option_flags,
             "recipe_011_simple_container",
             "Execute log command:\npodman pod logs -n --color --since '2026-01-01 12:00:00' --until '2026-01-01 13:00:00' --tail -1 --timestamps simple_container\n",
         ),
         (
-            false,
+            LogStreamMode::Show,
             Flags::new(),
             "recipe_006_commands/1",
             "Execute log command:\npodman pod logs -n --color -c cmd_pod-1 cmd_pod\n",
         ),
         (
-            false,
+            LogStreamMode::Show,
             Flags::new(),
             "recipe_006_commands/*db",
             "Execute log command:\npodman pod logs -n --color -c cmd_pod-db cmd_pod\n",
         ),
         (
-            false,
+            LogStreamMode::Show,
             Flags::new(),
             "recipe_006_commands/db",
             "Execute log command:\npodman pod logs -n --color -c cmd_pod-db cmd_pod\n",
         ),
         (
-            false,
+            LogStreamMode::Show,
             Flags::new(),
             "recipe_006_commands/cmd_pod-db",
             "Execute log command:\npodman pod logs -n --color -c cmd_pod-db cmd_pod\n",
         ),
         (
-            true,
+            LogStreamMode::Follow,
             Flags::new(),
             "recipe_006_commands/absolute_db",
             "Execute log command:\npodman pod logs -n --color -f -c absolute_db cmd_pod\n",
         ),
     ];
 
-    for (follow, flags, target, expected_output) in cases {
+    for (stream_mode, flags, target, expected_output) in cases {
         context.flags = flags;
         context.parameters = vec![String::from(target)];
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            execute_logs_with(&context, follow, &mut stdout, &mut stderr).unwrap(),
+            execute_logs(&context, stream_mode, &mut stdout, &mut stderr).unwrap(),
             ExecOutcome::Succeeded
         );
         assert_eq!(String::from_utf8(stdout).unwrap(), expected_output);

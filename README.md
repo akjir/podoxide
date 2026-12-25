@@ -33,7 +33,7 @@ cargo build --release
 sudo install -m 755 target/release/pods /usr/local/bin/pods
 ```
 
-Enable Bash tab-completion for the current session or install it persistently:
+Enable Bash tab-completion for the current session or install it persistently (requires `pods` on `PATH`; runs offline without invoking Podman):
 
 ```bash
 source .pods-completion.bash
@@ -100,9 +100,10 @@ Build, format-check, lint, and test the workspace:
 
 ```bash
 cargo build
-cargo fmt -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
 ## Disclaimer & License

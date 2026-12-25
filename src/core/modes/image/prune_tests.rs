@@ -4,24 +4,13 @@
 //! Unit tests for `pods image prune` deduplication, interactive confirmation, and preview rendering in [`super`].
 
 use std::collections::BTreeSet;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor};
 
 use crate::core::context::Context;
 use crate::error::{PodError, SystemError};
 use crate::io::system::env::{ConfirmationInput, MAX_CONFIRMATION_BYTES};
+use crate::io::system::test_support::BrokenPipeWriter;
 use super::{MAX_PREVIEW_RECORDS, execute_with, handle, scan_prunable_images};
-
-struct BrokenPipeWriter;
-
-impl Write for BrokenPipeWriter {
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-
-    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-}
 
 fn run_preview_with_no_in_use(context: &Context, images_output: &str) -> (String, String) {
     run_prune_with_no_in_use(context, ConfirmationInput::NonTty, Some(images_output), b"").unwrap()
@@ -70,7 +59,7 @@ fn execute_with_confirm_prompt_writes_stderr_and_aborts_on_decline_or_eof() {
     assert!(stderr_text.is_empty());
 
     let mut flag_sim_context = Context::new();
-    flag_sim_context.config.simulate = true;
+    flag_sim_context.config.simulate = false;
     flag_sim_context.flags.set_simulate(true);
     flag_sim_context.flags.set_all(true);
     flag_sim_context.flags.set_force(true);
@@ -78,7 +67,7 @@ fn execute_with_confirm_prompt_writes_stderr_and_aborts_on_decline_or_eof() {
         run_prune_with_no_in_use(&flag_sim_context, ConfirmationInput::NonTty, None, b"").unwrap();
     assert_eq!(all_stdout, "Prune images:\npodman image prune -f -a\n");
     assert!(all_stderr.is_empty());
-    assert!(handle(&sim_context).is_ok());
+    assert!(handle(&sim_context, &mut Vec::new(), &mut Vec::new()).is_ok());
 
     let mut interactive_context = Context::new();
     interactive_context.config.simulate = false;
@@ -484,4 +473,24 @@ fn execute_with_preview_queries_podman_and_excludes_in_use_images() {
     assert!(output.contains("Total space reclaimable:"));
     assert!(output.contains("12.5 MB\n"));
     assert!(stderr.is_empty());
+}
+
+#[test]
+fn scan_prunable_images_handles_short_id_in_use_empty_fields_and_size_overflow() {
+    let mut in_use = || Ok(BTreeSet::from([String::from("short_used")]));
+    let mut images = |_: bool| {
+        Some(String::from(
+            " short_used \x1f\x1fmy-repo\x1flatest\x1f10 MB\x1f1h ago\x1e\n\
+             \x1fsha256:only_long\x1f\x1f\x1f10000 PB\x1f2h ago\x1e\n\
+             id2\x1flong2\x1frepo_no_tag\x1f\x1f10000 PB\x1f3h ago\x1e\n",
+        ))
+    };
+
+    let scan = scan_prunable_images(true, true, &mut in_use, &mut images).unwrap();
+    assert_eq!(scan.image_count, 2);
+    assert!(scan.size_overflow);
+    assert!(!scan.truncated);
+    assert_eq!(scan.total_bytes, u64::MAX);
+    assert_eq!(scan.preview_entries[0].display_name, "sha256:only_long");
+    assert_eq!(scan.preview_entries[1].display_name, "repo_no_tag");
 }

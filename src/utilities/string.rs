@@ -3,7 +3,24 @@
 
 //! Zero-copy UTF-8 string clamping, character sanitization, identifier validation, and ASCII parsing helpers.
 
-use std::borrow::Cow;
+/// Maximum byte length stored or formatted for an offending CLI argument, PSL token, or line snippet.
+pub const MAX_ERROR_TOKEN_BYTES: usize = 256;
+
+/// Returns the terminal column display width (`0`, `1`, or `2`) of `character`.
+#[inline]
+#[must_use]
+pub const fn char_display_width(character: char) -> usize {
+    if character.is_ascii() {
+        return if character.is_ascii_control() { 0 } else { 1 };
+    }
+    if is_zero_width_display_char(character) {
+        return 0;
+    }
+    if is_wide_display_char(character) {
+        return 2;
+    }
+    1
+}
 
 /// Truncates `input` at the largest valid UTF-8 character boundary not exceeding `max_bytes`.
 #[must_use]
@@ -36,26 +53,14 @@ pub fn contains_control_or_whitespace(value: &str) -> bool {
     })
 }
 
-/// Escapes `value` with single quotes for safe command display when it is empty or contains non-token characters.
+/// Returns the byte length of the `\<char>` escape sequence starting at `backslash_index` in `text`.
 #[must_use]
-pub fn escape_shell(value: &str) -> Cow<'_, str> {
-    if value.is_empty() {
-        return Cow::Borrowed("''");
-    }
-    if value.bytes().all(is_safe_shell_byte) {
-        return Cow::Borrowed(value);
-    }
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('\'');
-    for character in value.chars() {
-        if character == '\'' {
-            escaped.push_str("'\\''");
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped.push('\'');
-    Cow::Owned(escaped)
+pub fn escape_sequence_byte_len(text: &str, backslash_index: usize) -> usize {
+    backslash_index
+        .checked_add(1)
+        .and_then(|next| text.get(next..))
+        .and_then(|rest| rest.chars().next())
+        .map_or(1, |character| 1 + character.len_utf8())
 }
 
 /// Evaluates whether `character` is a Unicode bidirectional formatting control character.
@@ -210,6 +215,65 @@ pub fn parse_ascii_u32(segment: &str) -> Option<u32> {
     segment.parse::<u32>().ok()
 }
 
+/// Parses `value` as a decimal TCP/UDP port number in `1..=65535`.
+#[must_use]
+pub fn parse_valid_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|&port| port > 0)
+}
+
+/// Appends shell-escaped `value` directly into `output` without allocating an intermediate `String`.
+pub fn push_escaped_shell(output: &mut String, value: &str) {
+    if value.is_empty() {
+        output.push_str("''");
+        return;
+    }
+    if value.bytes().all(is_safe_shell_byte) {
+        output.push_str(value);
+        return;
+    }
+    output.push('\'');
+    for character in value.chars() {
+        if character == '\'' {
+            output.push_str("'\\''");
+        } else {
+            output.push(character);
+        }
+    }
+    output.push('\'');
+}
+
+/// Clamps `input` to `max_bytes`, appends sanitized characters into `output`, and returns the total terminal display width.
+#[must_use]
+pub fn push_sanitized_display(output: &mut String, input: &str, max_bytes: usize) -> usize {
+    let clamped = clamp_utf8_prefix(input, max_bytes);
+    if clamped.bytes().all(is_printable_ascii_byte) {
+        output.push_str(clamped);
+        return clamped.len();
+    }
+    let mut display_width = 0usize;
+    for character in clamped.chars() {
+        let sanitized = sanitize_char(character);
+        output.push(sanitized);
+        display_width = display_width.saturating_add(char_display_width(sanitized));
+    }
+    display_width
+}
+
+/// Clamps `input` to `max_bytes` and appends characters sanitized with [`sanitize_char`] into `output`.
+pub fn push_sanitized_str(output: &mut String, input: &str, max_bytes: usize) {
+    let clamped = clamp_utf8_prefix(input, max_bytes);
+    if clamped.bytes().all(is_printable_ascii_byte) {
+        output.push_str(clamped);
+        return;
+    }
+    for character in clamped.chars() {
+        output.push(sanitize_char(character));
+    }
+}
+
 /// Replaces control characters, Unicode line/paragraph separators, and bidirectional formatting characters with an ASCII space.
 #[inline]
 #[must_use]
@@ -229,10 +293,34 @@ pub const fn sanitize_char(character: char) -> char {
 pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
     let clamped = clamp_utf8_prefix(input, max_bytes);
     let mut sanitized = String::with_capacity(clamped.len());
-    for character in clamped.chars() {
-        sanitized.push(sanitize_char(character));
-    }
+    push_sanitized_str(&mut sanitized, clamped, clamped.len());
     sanitized
+}
+
+/// Computes the terminal column display width of `input` clamped to `max_bytes` after applying [`sanitize_char`].
+#[must_use]
+pub fn sanitized_display_width(input: &str, max_bytes: usize) -> usize {
+    let clamped = clamp_utf8_prefix(input, max_bytes);
+    if clamped.bytes().all(is_printable_ascii_byte) {
+        return clamped.len();
+    }
+    clamped.chars().fold(0usize, |width, character| {
+        width.saturating_add(char_display_width(sanitize_char(character)))
+    })
+}
+
+/// Maps an escaped byte following `\` inside a double-quoted PSL string to its decoded character.
+#[inline]
+#[must_use]
+pub const fn unescape_psl_byte(byte: u8) -> Option<char> {
+    match byte {
+        b'"' => Some('"'),
+        b'\\' => Some('\\'),
+        b'n' => Some('\n'),
+        b'r' => Some('\r'),
+        b't' => Some('\t'),
+        _ => None,
+    }
 }
 
 /// Appends `character` (lowercased, or collapsed to `'_'` on whitespace transitions) to `normalized`.
@@ -248,6 +336,13 @@ fn append_normalized_char(normalized: &mut String, character: char, in_whitespac
     for lower in character.to_lowercase() {
         normalized.push(lower);
     }
+}
+
+/// Evaluates whether `byte` is printable ASCII (`0x20..=0x7E`), requiring neither sanitization nor multi-column width lookup.
+#[inline]
+#[must_use]
+const fn is_printable_ascii_byte(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7E)
 }
 
 /// Evaluates whether every trailing byte of a pod or container name matches `[a-z0-9_.-]`.
@@ -270,16 +365,60 @@ fn is_valid_unmanaged_name_rest(rest: &[u8]) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.')
 }
 
+/// Evaluates whether a non-ASCII `character` occupies two terminal columns (East Asian Wide/Fullwidth and common emoji blocks).
+#[inline]
+#[must_use]
+const fn is_wide_display_char(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F9FF
+            | 0x1FA00..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// Evaluates whether a non-ASCII `character` occupies zero terminal columns (combining marks, joiners, variation selectors, and C1/format controls).
+#[inline]
+#[must_use]
+const fn is_zero_width_display_char(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x0080..=0x009F
+            | 0x00AD
+            | 0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_utf8_prefix, contains_control_or_bidi, contains_control_or_whitespace, escape_shell,
-        is_bidi_control, is_empty_value_literal, is_identifier_continue, is_identifier_start,
-        is_safe_shell_byte, is_valid_container_suffix, is_valid_group_target, is_valid_identifier,
-        is_valid_log_tail, is_valid_log_time, is_valid_pod_or_container_name,
-        is_valid_recipe_identifier, is_valid_target_segment, is_valid_text, is_valid_token,
-        is_valid_unmanaged_container_name, normalize_name, parse_ascii_u32, sanitize_char,
-        sanitize_text,
+        char_display_width, clamp_utf8_prefix, contains_control_or_bidi,
+        contains_control_or_whitespace, escape_sequence_byte_len, is_bidi_control,
+        is_empty_value_literal, is_identifier_continue, is_identifier_start, is_safe_shell_byte,
+        is_valid_container_suffix, is_valid_group_target, is_valid_identifier, is_valid_log_tail,
+        is_valid_log_time, is_valid_pod_or_container_name, is_valid_recipe_identifier,
+        is_valid_target_segment, is_valid_text, is_valid_token, is_valid_unmanaged_container_name,
+        normalize_name, parse_ascii_u32, parse_valid_port, push_escaped_shell,
+        push_sanitized_display, push_sanitized_str, sanitize_char, sanitize_text,
+        sanitized_display_width, unescape_psl_byte,
     };
 
     #[test]
@@ -337,17 +476,17 @@ mod tests {
         assert!(is_safe_shell_byte(b'@'));
         assert!(!is_safe_shell_byte(b' '));
         assert!(!is_safe_shell_byte(b'\''));
-        assert_eq!(escape_shell(""), "''");
-        assert_eq!(
-            escape_shell("registry.io/alpine:latest"),
-            "registry.io/alpine:latest"
-        );
-        assert_eq!(escape_shell("O'Hara"), "'O'\\''Hara'");
-        assert_eq!(escape_shell("Hancock 2"), "'Hancock 2'");
-        assert_eq!(
-            escape_shell("echo 'hello world'"),
-            "'echo '\\''hello world'\\'''"
-        );
+        for (raw, expected) in [
+            ("", "''"),
+            ("registry.io/alpine:latest", "registry.io/alpine:latest"),
+            ("O'Hara", "'O'\\''Hara'"),
+            ("Hancock 2", "'Hancock 2'"),
+            ("echo 'hello world'", "'echo '\\''hello world'\\'''"),
+        ] {
+            let mut escaped = String::new();
+            push_escaped_shell(&mut escaped, raw);
+            assert_eq!(escaped, expected);
+        }
 
         assert!(is_valid_text("Example Web Stack"));
         assert!(!is_valid_text(""));
@@ -431,6 +570,15 @@ mod tests {
         assert_eq!(parse_ascii_u32("5a"), None);
         assert_eq!(parse_ascii_u32("999999999999999999999"), None);
 
+        assert_eq!(parse_valid_port("1"), Some(1));
+        assert_eq!(parse_valid_port("8080"), Some(8080));
+        assert_eq!(parse_valid_port("65535"), Some(65535));
+        assert_eq!(parse_valid_port("0"), None);
+        assert_eq!(parse_valid_port("65536"), None);
+        assert_eq!(parse_valid_port(""), None);
+        assert_eq!(parse_valid_port("+80"), None);
+        assert_eq!(parse_valid_port("80a"), None);
+
         assert_eq!(normalize_name("      si  po"), "si_po");
         assert_eq!(normalize_name(" supR App  "), "supr_app");
         assert_eq!(normalize_name("  *DB\t\tServer "), "*db_server");
@@ -467,5 +615,42 @@ mod tests {
         assert!(!is_valid_container_suffix("-bad"));
         assert!(!is_valid_container_suffix(".bad"));
         assert!(!is_valid_container_suffix("a..b"));
+    }
+
+    #[test]
+    fn display_width_push_helpers_and_psl_escapes_handle_unicode_and_bounds() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('\n'), 0);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(char_display_width('\u{1F600}'), 2);
+
+        assert_eq!(sanitized_display_width("abc", 10), 3);
+        assert_eq!(sanitized_display_width("a\n中", 10), 4);
+        assert_eq!(sanitized_display_width("e\u{0301}", 10), 1);
+
+        let mut display_buffer = String::new();
+        let width = push_sanitized_display(&mut display_buffer, "hi\u{202E}中", 16);
+        assert_eq!(display_buffer, "hi 中");
+        assert_eq!(width, 5);
+
+        let mut plain_buffer = String::new();
+        push_sanitized_str(&mut plain_buffer, "ab\ncd", 4);
+        assert_eq!(plain_buffer, "ab c");
+
+        let mut shell_buffer = String::new();
+        push_escaped_shell(&mut shell_buffer, "O'Hara");
+        assert_eq!(shell_buffer, "'O'\\''Hara'");
+
+        assert_eq!(escape_sequence_byte_len("\\n", 0), 2);
+        assert_eq!(escape_sequence_byte_len("\\é", 0), 3);
+        assert_eq!(escape_sequence_byte_len("\\", 0), 1);
+
+        assert_eq!(unescape_psl_byte(b'"'), Some('"'));
+        assert_eq!(unescape_psl_byte(b'\\'), Some('\\'));
+        assert_eq!(unescape_psl_byte(b'n'), Some('\n'));
+        assert_eq!(unescape_psl_byte(b'r'), Some('\r'));
+        assert_eq!(unescape_psl_byte(b't'), Some('\t'));
+        assert_eq!(unescape_psl_byte(b'x'), None);
     }
 }

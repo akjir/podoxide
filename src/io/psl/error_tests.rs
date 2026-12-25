@@ -44,7 +44,10 @@ fn diagnostic_columns_highlight_exact_offending_tokens() {
 
 #[test]
 fn enforce_all_resource_limits_and_prescan_bounds() {
-    // 1. MAX_FILE_BYTES + 1
+    // 1. MAX_FILE_BYTES exact limit succeeds, MAX_FILE_BYTES + 1 fails
+    let exact_limit = " ".repeat(MAX_FILE_BYTES);
+    assert!(parse_psl(&exact_limit).is_ok());
+
     let oversized = " ".repeat(MAX_FILE_BYTES + 1);
     assert_eq!(
         parse_psl(&oversized),
@@ -125,15 +128,15 @@ fn enforce_all_resource_limits_and_prescan_bounds() {
     );
 
     // 4. MAX_STMTS_PER_BLOCK (512 succeeds, 513 fails before scanning 513th statement)
-    let valid_stmts = format!("b {{\n{}}}\n", "k v\n".repeat(MAX_STMTS_PER_BLOCK));
-    assert!(parse_psl(&valid_stmts).is_ok());
+    let valid_statements = format!("b {{\n{}}}\n", "k v\n".repeat(MAX_STMTS_PER_BLOCK));
+    assert!(parse_psl(&valid_statements).is_ok());
 
-    let excessive_stmts = format!(
+    let excessive_statements = format!(
         "b {{\n{}123invalid \"unterminated\n}}\n",
         "k v\n".repeat(MAX_STMTS_PER_BLOCK)
     );
     assert_eq!(
-        parse_psl(&excessive_stmts),
+        parse_psl(&excessive_statements),
         Err(PslError::with_column(
             PslErrorKind::LimitExceeded,
             MAX_STMTS_PER_BLOCK + 2,
@@ -141,20 +144,34 @@ fn enforce_all_resource_limits_and_prescan_bounds() {
         ))
     );
 
-    // 5. MAX_ARGS_PER_STMT (64 succeeds, 65 fails before scanning 65th argument)
-    let valid_args = format!("b {{\n    k{}\n}}\n", " a".repeat(MAX_ARGS_PER_STMT));
-    assert!(parse_psl(&valid_args).is_ok());
+    // 5. MAX_ARGS_PER_STMT (64 succeeds, 65 fails before scanning 65th argument for directives and block headers)
+    let valid_arguments = format!("b {{\n    k{}\n}}\n", " a".repeat(MAX_ARGS_PER_STMT));
+    assert!(parse_psl(&valid_arguments).is_ok());
 
-    let excessive_args = format!(
+    let valid_header_arguments = format!("b{} {{}}\n", " a".repeat(MAX_ARGS_PER_STMT));
+    assert!(parse_psl(&valid_header_arguments).is_ok());
+
+    let excessive_arguments = format!(
         "b {{\n    k{} \"unterminated\n}}\n",
         " a".repeat(MAX_ARGS_PER_STMT)
     );
     assert_eq!(
-        parse_psl(&excessive_args),
+        parse_psl(&excessive_arguments),
         Err(PslError::with_column(
             PslErrorKind::LimitExceeded,
             2,
             7 + (MAX_ARGS_PER_STMT * 2),
+        ))
+    );
+
+    let excessive_header_arguments =
+        format!("b{} \"unterminated {{}}\n", " a".repeat(MAX_ARGS_PER_STMT));
+    assert_eq!(
+        parse_psl(&excessive_header_arguments),
+        Err(PslError::with_column(
+            PslErrorKind::LimitExceeded,
+            1,
+            3 + (MAX_ARGS_PER_STMT * 2),
         ))
     );
 }
@@ -168,6 +185,7 @@ fn reject_invalid_block_headers_and_root_or_empty_directives() {
         ("pod \"app\"{\n}\n", 10),
         ("pod 'app'{\n}\n", 10),
         ("pod --flag='app'{\n}\n", 17),
+        ("pod --flag=\"app\"{\n}\n", 17),
     ];
     for (input, expected_column) in bad_headers {
         assert_eq!(
@@ -183,6 +201,14 @@ fn reject_invalid_block_headers_and_root_or_empty_directives() {
 
     assert_eq!(
         parse_psl("general\n"),
+        Err(PslError::with_column(
+            PslErrorKind::MissingDirectiveArgument,
+            1,
+            1,
+        ))
+    );
+    assert_eq!(
+        parse_psl("general\r\n"),
         Err(PslError::with_column(
             PslErrorKind::MissingDirectiveArgument,
             1,
@@ -362,11 +388,20 @@ fn reject_unexpected_tokens_and_delimiter_injections() {
         ("# bad\u{0085}comment\n", 1, 6),
         ("# bad\u{2028}pod app {}\n", 1, 6),
         ("# bad\u{2029}pod app {}\n", 1, 6),
+        ("# bad\u{202E}hidden\n", 1, 6),
+        ("# bad\u{2066}hidden\n", 1, 6),
+        ("# bad\u{061C}hidden\n", 1, 6),
+        ("\u{202E}general {\n}\n", 1, 1),
+        ("general\u{202E} {\n}\n", 1, 8),
+        ("general {\n    key val\u{202E}\n}\n", 2, 12),
         ("general\u{00A0}{\n}\n", 1, 8),
         ("\u{00A0}general {\n}\n", 1, 1),
         ("general {\n    key val\x07\n}\n", 2, 12),
         ("general {\n    key val }\n", 2, 13),
+        ("general {\n    key val}\n}\n", 2, 12),
         ("general {\n    key}\n}\n", 2, 8),
+        ("general\"app\" {}\n", 1, 8),
+        ("general'app' {}\n", 1, 8),
     ];
 
     for (input, expected_line, expected_column) in cases {

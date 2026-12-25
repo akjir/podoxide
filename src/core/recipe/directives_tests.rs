@@ -41,7 +41,7 @@ fn recipe_parser_enforces_entry_cap_and_strict_publish_registry_image_and_volume
         ]
     );
 
-    for bad_publish in [
+    let bad_publishes = [
         "publish 1 2 3 4",
         "publish \"\"",
         "publish 0",
@@ -58,7 +58,8 @@ fn recipe_parser_enforces_entry_cap_and_strict_publish_registry_image_and_volume
         "publish 8080:80/BOGUS",
         "publish 999.999.999.999:80 80",
         "publish 8080:80:70",
-    ] {
+    ];
+    for bad_publish in bad_publishes {
         let expected_kind = if bad_publish == "publish 1 2 3 4" {
             RecipeErrorKind::InvalidArgumentCount
         } else {
@@ -87,8 +88,9 @@ fn recipe_parser_enforces_entry_cap_and_strict_publish_registry_image_and_volume
         );
     }
 
-    let dup_vol_err = Recipe::from_str("container {\n    volume data data\n}\n").unwrap_err();
-    match dup_vol_err {
+    let duplicate_volume_error =
+        Recipe::from_str("container {\n    volume data data\n}\n").unwrap_err();
+    match duplicate_volume_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidVolume);
             let diagnostic = recipe_error.diagnostic.as_ref().unwrap();
@@ -98,17 +100,16 @@ fn recipe_parser_enforces_entry_cap_and_strict_publish_registry_image_and_volume
         other => panic!("expected InvalidVolume diagnostic at col 17, got {other:?}"),
     }
 
-    let mut over_cap = String::from("pod app {\n    name App\n    registry docker.io\n");
-    let lines_needed = (MAX_ENTRIES_PER_BLOCK / 50) + 1;
-    for _ in 0..lines_needed {
-        over_cap.push_str("    option");
-        for i in 0..50 {
-            let _ = write!(over_cap, " --env=K{i}=1");
-        }
-        over_cap.push('\n');
+    let mut option_line = String::from("    option");
+    for i in 0..50 {
+        let _ = write!(option_line, " --env=K{i}=1");
     }
-    over_cap.push_str("}\n");
-    assert_recipe_error(&over_cap, RecipeErrorKind::InvalidOption);
+    option_line.push('\n');
+    let lines_needed = (MAX_ENTRIES_PER_BLOCK / 50) + 1;
+    let mut over_capacity = String::from("pod app {\n    name App\n    registry docker.io\n");
+    over_capacity.push_str(&option_line.repeat(lines_needed));
+    over_capacity.push_str("}\n");
+    assert_recipe_error(&over_capacity, RecipeErrorKind::InvalidOption);
 }
 
 #[test]
@@ -320,11 +321,11 @@ fn recipe_parser_rejects_structural_and_security_violations() {
         other => panic!("expected InvalidVolume, got {other:?}"),
     }
 
-    let volume_diag_error = Recipe::from_str(
+    let volume_diagnostic_error = Recipe::from_str(
         "container {\n    volume   data /var/lib/db/data:Z # Mounts 'data' with SELinux label 'Z'\n}\n",
     )
     .unwrap_err();
-    match volume_diag_error {
+    match volume_diagnostic_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidVolume);
             assert_eq!(recipe_error.token.as_deref(), Some("/var/lib/db/data:Z"));
@@ -339,9 +340,9 @@ fn recipe_parser_rejects_structural_and_security_violations() {
         other => panic!("expected InvalidVolume, got {other:?}"),
     }
 
-    let multi_cmd_err =
+    let multi_command_error =
         Recipe::from_str("container {\n    command \"a b\" \"a\\nb\"\n}\n").unwrap_err();
-    match multi_cmd_err {
+    match multi_command_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidCommand);
             let diagnostic = recipe_error.diagnostic.as_ref().unwrap();
@@ -350,9 +351,9 @@ fn recipe_parser_rejects_structural_and_security_violations() {
         other => panic!("expected InvalidCommand at arg 2, got {other:?}"),
     }
 
-    let multi_opt_err =
-        Recipe::from_str("container {\n    option \"foo bar\" \"foo\\nbar\"\n}\n").unwrap_err();
-    match multi_opt_err {
+    let multi_option_error =
+        Recipe::from_str("container {\n    option --env-val \"foo\\nbar\"\n}\n").unwrap_err();
+    match multi_option_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidOption);
             let diagnostic = recipe_error.diagnostic.as_ref().unwrap();

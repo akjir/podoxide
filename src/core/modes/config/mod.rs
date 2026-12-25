@@ -4,15 +4,17 @@
 //! Config mode (`pods config` / `pods cfg`) action dispatcher.
 
 pub mod edit;
-pub mod help;
 pub mod inspect;
 mod render;
 pub mod show;
 
-use crate::core::context::{ConfigAction, Context};
-use crate::core::log;
+use std::io::Write;
+
+use crate::core::context::{ConfigAction, Context, Mode};
+use crate::core::modes::help;
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
+use crate::io::log;
 
 /// Dispatches `config` mode execution to the resolved sub-action (`edit`, `help`, `inspect`, or `show`).
 ///
@@ -20,25 +22,27 @@ use crate::io::exec::command::ExecOutcome;
 ///
 /// 1. Log that `config` mode is active when debug logging is enabled.
 /// 2. Route [`ConfigAction`] in enum declaration order (`Edit`, `Help`, `Inspect`, `Show`)
-///    to the corresponding action module ([`edit::handle`], [`help::handle`], [`inspect::handle`], [`show::handle`]).
+///    to the corresponding action handler.
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] if the selected action handler fails.
-pub fn handle(context: &Context, action: ConfigAction) -> Result<ExecOutcome, PodError> {
-    log::debug("Config mode is used.");
+pub fn handle<W: Write, E: Write>(
+    context: &Context,
+    action: ConfigAction,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
+    log::write_debug(stderr, "Config mode is used.");
     match action {
-        ConfigAction::Edit => edit::handle(context),
-        ConfigAction::Help => {
-            help::handle(context)?;
-            Ok(ExecOutcome::Succeeded)
-        }
+        ConfigAction::Edit => edit::handle(context, stdout, stderr),
+        ConfigAction::Help => help::handle(Mode::Config, stdout),
         ConfigAction::Inspect => {
-            inspect::handle(context)?;
+            inspect::handle(context, stdout)?;
             Ok(ExecOutcome::Succeeded)
         }
         ConfigAction::Show => {
-            show::handle(context)?;
+            show::handle(context, stdout)?;
             Ok(ExecOutcome::Succeeded)
         }
     }
@@ -46,16 +50,16 @@ pub fn handle(context: &Context, action: ConfigAction) -> Result<ExecOutcome, Po
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use crate::core::config::{Config, DEFAULT_CONFIG_PATH};
+    use crate::core::config::Config;
     use crate::core::context::{ConfigAction, Context};
     use crate::io::exec::command::ExecOutcome;
+    use crate::io::system::test_support::write_sample_workspace;
     use super::handle;
 
     #[test]
     fn handle_routes_config_actions() {
-        let root_config = Config::load(Path::new(DEFAULT_CONFIG_PATH)).unwrap();
+        let (_workspace, config_path) = write_sample_workspace("config_routes");
+        let sample_config = Config::load(&config_path).unwrap();
 
         for action in [
             ConfigAction::Edit,
@@ -64,20 +68,30 @@ mod tests {
             ConfigAction::Show,
         ] {
             let mut context = Context::new();
-            context.config = root_config.clone();
+            context.config = sample_config.clone();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             assert_eq!(
-                handle(&context, action).unwrap(),
+                handle(&context, action, &mut stdout, &mut stderr).unwrap(),
                 ExecOutcome::Succeeded,
                 "expected config::{action} to succeed"
             );
         }
 
         let mut failing_editor = Context::new();
-        failing_editor.config = root_config;
+        failing_editor.config = sample_config;
         failing_editor.config.editor = String::from("false");
         failing_editor.config.simulate = false;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
         assert_eq!(
-            handle(&failing_editor, ConfigAction::Edit).unwrap(),
+            handle(
+                &failing_editor,
+                ConfigAction::Edit,
+                &mut stdout,
+                &mut stderr
+            )
+            .unwrap(),
             ExecOutcome::Failed,
             "config edit must propagate non-zero editor exit as ExecOutcome::Failed"
         );

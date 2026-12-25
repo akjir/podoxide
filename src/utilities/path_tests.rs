@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
+use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
 use super::{
     build_full_path, has_parent_dir, has_regular_target_name, is_disallowed_editor_value,
     is_valid_directory, is_valid_directory_path, is_valid_editor_value, is_valid_target_path,
@@ -127,6 +127,11 @@ fn parent_dir_extension_and_lexical_normalization() {
     assert!(!matches_extension(".pod", Some(".pod")));
     assert!(!matches_extension("..pod", Some(".pod")));
     assert!(!matches_extension("...pod", Some(".pod")));
+    assert!(!matches_extension(".. .pod", Some(".pod")));
+    assert!(!matches_extension(". .conf", Some(".conf")));
+    assert!(!matches_extension(" . ", None));
+    assert!(!is_valid_target_path(Path::new("./.. .pod")));
+    assert!(!is_valid_target_path(Path::new("./. .conf")));
     assert!(!matches_extension("app.txt", Some(".pod")));
     assert!(matches_extension("anything", None));
     assert!(!matches_extension("", None));

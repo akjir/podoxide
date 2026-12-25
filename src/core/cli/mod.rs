@@ -31,16 +31,18 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    context.flags = Flags::new();
-    let positionals = flags::scan_raw_arguments(&mut context.flags, arguments)?;
+    let mut flags = Flags::new();
+    let positionals = flags::scan_raw_arguments(&mut flags, arguments)?;
     let (action, parameters) = positionals::parse_mode(positionals)?;
+    flags::validate_mode_flags(&flags, action, &parameters)?;
+    let config_name = config::resolve_config_name(flags.config.as_deref());
+    let config_path = config::resolve_config_path(flags.config.as_deref());
+    let simulate = context.config.simulate || flags.simulate();
+    context.flags = flags;
     context.action = action;
     context.parameters = parameters;
-    flags::validate_mode_flags(context)?;
-    context.config.name = config::resolve_config_name(context.flags.config.as_deref());
-    context.config.path = config::resolve_config_path(context.flags.config.as_deref());
-    if context.flags.simulate() {
-        context.config.simulate = true;
-    }
+    context.config.name = config_name;
+    context.config.path = config_path;
+    context.config.simulate = simulate;
     Ok(())
 }

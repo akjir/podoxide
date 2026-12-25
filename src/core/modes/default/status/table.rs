@@ -8,9 +8,8 @@ use std::io::Write;
 use std::iter;
 use std::str::Chars;
 
-use crate::core::log::{self, MAX_LOG_MESSAGE_BYTES};
 use crate::io::exec::podman::FIELD_DELIMITER;
-use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
+use crate::io::log::{self, MAX_LOG_MESSAGE_BYTES};
 use crate::utilities::{format, string};
 
 const COLUMN_SEPARATOR: &str = "   ";
@@ -51,6 +50,44 @@ pub(super) struct StatusRow<'a> {
 }
 
 impl<'a> StatusRow<'a> {
+    /// Decodes a borrowed JSON-quoted `command` field in place for `--full` table output.
+    pub(super) fn decode_command(&mut self) {
+        if let Cow::Borrowed(raw) = self.command {
+            self.command = decode_json_string(raw);
+        }
+    }
+
+    /// Returns the seven default column values in display order.
+    #[must_use]
+    pub(super) const fn default_cells(&self) -> [&str; DEFAULT_COLUMN_COUNT] {
+        [
+            self.id,
+            self.pod,
+            self.name,
+            self.status,
+            self.restarts,
+            self.created,
+            self.image,
+        ]
+    }
+
+    /// Returns all ten `--full` column values in display order.
+    #[must_use]
+    pub(super) fn full_cells(&self) -> [&str; FULL_COLUMN_COUNT] {
+        [
+            self.id,
+            self.pod,
+            self.name,
+            self.target_name,
+            self.status,
+            self.restarts,
+            self.created,
+            self.image,
+            self.command.as_ref(),
+            self.ports,
+        ]
+    }
+
     /// Creates a synthesized `"Not Found"` [`StatusRow`] for a missing managed container.
     #[must_use]
     pub(super) const fn missing(name: &'a str, pod: &'a str, target_name: &'a str) -> Self {
@@ -90,37 +127,6 @@ impl<'a> StatusRow<'a> {
             target_name: name,
         }
     }
-
-    /// Returns the seven default column values in display order.
-    #[must_use]
-    pub(super) const fn default_cells(&self) -> [&str; DEFAULT_COLUMN_COUNT] {
-        [
-            self.id,
-            self.pod,
-            self.name,
-            self.status,
-            self.restarts,
-            self.created,
-            self.image,
-        ]
-    }
-
-    /// Returns all ten `--full` column values in display order.
-    #[must_use]
-    pub(super) fn full_cells(&self) -> [&str; FULL_COLUMN_COUNT] {
-        [
-            self.id,
-            self.pod,
-            self.name,
-            self.target_name,
-            self.status,
-            self.restarts,
-            self.created,
-            self.image,
-            self.command.as_ref(),
-            self.ports,
-        ]
-    }
 }
 
 /// Formats a slice of table `cells` padded to `widths`, separated by [`COLUMN_SEPARATOR`], with trailing ASCII spaces trimmed.
@@ -150,7 +156,7 @@ pub(super) fn parse_status_record(record: &str) -> Option<StatusRow<'_>> {
         return None;
     }
     Some(StatusRow {
-        command: decode_json_string(raw_command),
+        command: Cow::Borrowed(raw_command),
         created,
         id,
         image,
@@ -163,14 +169,12 @@ pub(super) fn parse_status_record(record: &str) -> Option<StatusRow<'_>> {
     })
 }
 
-/// Updates each entry in `widths` with the maximum of its current value and the visible character count of the corresponding cell in `cells`.
+/// Updates each entry in `widths` with the maximum of its current value and the sanitized terminal display width of the corresponding cell in `cells`.
 pub(super) fn update_column_widths(widths: &mut [usize], cells: &[&str]) {
     for (width, cell) in widths.iter_mut().zip(cells.iter()) {
-        let char_len = string::clamp_utf8_prefix(cell, MAX_LOG_MESSAGE_BYTES)
-            .chars()
-            .count();
-        if char_len > *width {
-            *width = char_len;
+        let display_width = string::sanitized_display_width(cell, MAX_LOG_MESSAGE_BYTES);
+        if display_width > *width {
+            *width = display_width;
         }
     }
 }
@@ -180,13 +184,8 @@ pub(super) fn write_invalid_recipes_hint<W: Write>(invalid_recipes: &[String], s
     if invalid_recipes.is_empty() {
         return;
     }
-    let capacity = collection::bounded_capacity(invalid_recipes.len(), MAX_COLLECTION_PREALLOC);
-    let mut refs = Vec::with_capacity(capacity);
-    for name in invalid_recipes {
-        refs.push(name.as_str());
-    }
     log::write_print(stdout, "");
-    log::write_print(stdout, &format::format_recipe_error_hint(&refs));
+    log::write_print(stdout, &format::format_recipe_error_hint(invalid_recipes));
 }
 
 /// Formats and writes the aligned status header and container rows to `stdout` using a single reusable scratch buffer.
@@ -309,16 +308,23 @@ fn estimate_row_capacity(widths: &[usize]) -> usize {
         .min(MAX_LOG_MESSAGE_BYTES)
 }
 
-/// Appends `cells` padded to `widths`, separated by [`COLUMN_SEPARATOR`], into `buffer` and trims trailing ASCII spaces.
+/// Appends `cells` padded to `widths`, separated by [`COLUMN_SEPARATOR`], bounded to [`MAX_LOG_MESSAGE_BYTES`] into `buffer` and trims trailing ASCII spaces.
 fn format_table_row_into(buffer: &mut String, cells: &[&str], widths: &[usize]) {
     let pair_count = cells.len().min(widths.len());
     let last_index = pair_count.saturating_sub(1);
     for (i, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
+        if buffer.len() >= MAX_LOG_MESSAGE_BYTES {
+            break;
+        }
         if i > 0 {
-            buffer.push_str(COLUMN_SEPARATOR);
+            let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(buffer.len());
+            buffer.push_str(string::clamp_utf8_prefix(COLUMN_SEPARATOR, remaining));
+            if buffer.len() >= MAX_LOG_MESSAGE_BYTES {
+                break;
+            }
         }
         if i == last_index {
-            push_sanitized_cell(buffer, cell);
+            let _ = push_sanitized_cell(buffer, cell);
         } else {
             push_padded_cell(buffer, cell, width);
         }
@@ -326,29 +332,20 @@ fn format_table_row_into(buffer: &mut String, cells: &[&str], widths: &[usize]) 
     buffer.truncate(buffer.trim_end_matches(' ').len());
 }
 
-/// Appends sanitized `value` right-padded with ASCII spaces to `width` visible characters into `buffer`.
+/// Appends sanitized `value` right-padded with ASCII spaces to `width` display columns within the remaining [`MAX_LOG_MESSAGE_BYTES`] budget.
 fn push_padded_cell(buffer: &mut String, value: &str, width: usize) {
-    let char_len = push_sanitized_cell(buffer, value);
-    let clamped_width = width.min(MAX_LOG_MESSAGE_BYTES);
-    let pad = clamped_width.saturating_sub(char_len);
-    if pad > 0 {
-        buffer.extend(iter::repeat_n(' ', pad));
+    let display_width = push_sanitized_cell(buffer, value);
+    let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(buffer.len());
+    let padding = width.saturating_sub(display_width).min(remaining);
+    if padding > 0 {
+        buffer.extend(iter::repeat_n(' ', padding));
     }
 }
 
-/// Appends `value` clamped to [`MAX_LOG_MESSAGE_BYTES`] with control/BiDi characters sanitized into `buffer`, returning its visible character count.
+/// Appends `value` clamped to the remaining [`MAX_LOG_MESSAGE_BYTES`] budget with control/BiDi characters sanitized into `buffer`, returning its terminal display width.
 fn push_sanitized_cell(buffer: &mut String, value: &str) -> usize {
-    let clamped = string::clamp_utf8_prefix(value, MAX_LOG_MESSAGE_BYTES);
-    if !string::contains_control_or_bidi(clamped) {
-        buffer.push_str(clamped);
-        return clamped.chars().count();
-    }
-    let mut char_len = 0usize;
-    for character in clamped.chars() {
-        buffer.push(string::sanitize_char(character));
-        char_len += 1;
-    }
-    char_len
+    let remaining = MAX_LOG_MESSAGE_BYTES.saturating_sub(buffer.len());
+    string::push_sanitized_display(buffer, value, remaining)
 }
 
 /// Reads four hexadecimal ASCII digits from `chars` into a `u16`.
@@ -362,7 +359,7 @@ fn read_hex_u16(chars: &mut Chars<'_>) -> Option<u16> {
     Some(value)
 }
 
-/// Formats `cells` into reusable `buffer`, clamps to [`MAX_LOG_MESSAGE_BYTES`], and writes the line to `stdout`.
+/// Formats `cells` into reusable `buffer` within [`MAX_LOG_MESSAGE_BYTES`] and writes the line to `stdout`.
 fn write_table_row<W: Write>(
     buffer: &mut String,
     cells: &[&str],
@@ -371,8 +368,6 @@ fn write_table_row<W: Write>(
 ) {
     buffer.clear();
     format_table_row_into(buffer, cells, widths);
-    let clamped_len = string::clamp_utf8_prefix(buffer, MAX_LOG_MESSAGE_BYTES).len();
-    buffer.truncate(clamped_len);
     buffer.push('\n');
     let _ = stdout.write_all(buffer.as_bytes());
 }

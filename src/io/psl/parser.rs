@@ -44,14 +44,14 @@ impl<'a> Parser<'a> {
     }
 
     /// Pops the innermost open block on `}`, verifies that no trailing tokens follow on the line, and attaches the block to its parent or root document.
-    fn close_block(&mut self, statement_line: usize) -> Result<(), PslError> {
+    fn close_block(&mut self) -> Result<(), PslError> {
         let Some(open_block) = self.open_blocks.pop() else {
             return Err(self
                 .scanner
-                .error_here(PslErrorKind::UnexpectedClosingBrace, statement_line));
+                .error_here(PslErrorKind::UnexpectedClosingBrace));
         };
         self.scanner.advance_byte();
-        self.scanner.expect_end_of_line(statement_line)?;
+        self.scanner.expect_end_of_line()?;
         self.push_block(open_block.block);
         Ok(())
     }
@@ -66,11 +66,9 @@ impl<'a> Parser<'a> {
         open_brace_offset: usize,
     ) -> Result<(), PslError> {
         if self.open_blocks.len() >= MAX_NESTING_DEPTH || self.total_blocks >= MAX_BLOCKS_PER_DOC {
-            return Err(self.scanner.error_at(
-                PslErrorKind::LimitExceeded,
-                statement_line,
-                open_brace_offset,
-            ));
+            return Err(self
+                .scanner
+                .error_at(PslErrorKind::LimitExceeded, open_brace_offset));
         }
 
         self.scanner.skip_horizontal_whitespace()?;
@@ -80,7 +78,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        self.scanner.expect_end_of_line(statement_line)?;
+        self.scanner.expect_end_of_line()?;
 
         self.total_blocks += 1;
         if is_inline_empty {
@@ -112,11 +110,10 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            let statement_line = self.scanner.line();
             if self.scanner.peek_byte() == Some(b'}') {
-                self.close_block(statement_line)?;
+                self.close_block()?;
             } else {
-                self.parse_statement(statement_line)?;
+                self.parse_statement()?;
             }
         }
 
@@ -136,29 +133,26 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses a single block header or directive line starting at `statement_line`.
-    fn parse_statement(&mut self, statement_line: usize) -> Result<(), PslError> {
+    /// Parses a single block header or directive line starting at the scanner's current line.
+    fn parse_statement(&mut self) -> Result<(), PslError> {
+        let statement_line = self.scanner.line();
         if self.open_blocks.is_empty() && self.total_blocks >= MAX_BLOCKS_PER_DOC {
-            return Err(self
-                .scanner
-                .error_here(PslErrorKind::LimitExceeded, statement_line));
+            return Err(self.scanner.error_here(PslErrorKind::LimitExceeded));
         }
         if self
             .open_blocks
             .last()
             .is_some_and(|parent| parent.block.statements.len() >= MAX_STMTS_PER_BLOCK)
         {
-            return Err(self
-                .scanner
-                .error_here(PslErrorKind::LimitExceeded, statement_line));
+            return Err(self.scanner.error_here(PslErrorKind::LimitExceeded));
         }
 
         let statement_line_start = self.scanner.line_start();
         let identifier_offset = self.scanner.cursor();
-        let name = self.scanner.scan_identifier(statement_line)?;
+        let name = self.scanner.scan_identifier()?;
         let mut arguments = Vec::new();
 
-        while !self.scanner.is_statement_end(statement_line)? {
+        while !self.scanner.is_statement_end()? {
             if self.scanner.peek_byte() == Some(b'{') {
                 let open_brace_offset = self.scanner.cursor();
                 self.scanner.advance_byte();
@@ -171,11 +165,9 @@ impl<'a> Parser<'a> {
                 );
             }
             if arguments.len() >= MAX_ARGS_PER_STMT {
-                return Err(self
-                    .scanner
-                    .error_here(PslErrorKind::LimitExceeded, statement_line));
+                return Err(self.scanner.error_here(PslErrorKind::LimitExceeded));
             }
-            let argument = self.scanner.scan_argument(statement_line)?;
+            let argument = self.scanner.scan_argument()?;
             if arguments.is_empty() {
                 arguments.reserve(INITIAL_ARGS_CAPACITY);
             }

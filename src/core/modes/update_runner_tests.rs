@@ -9,12 +9,13 @@ use std::str::FromStr;
 
 use crate::core::config::Config;
 use crate::core::context::Context;
-use crate::core::log;
 use crate::core::update::{PullCache, SummaryKind, UpdateRunners};
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError};
 use crate::io::exec::command::ExecOutcome;
 use crate::io::exec::podman::{PullOutcome, PullResult};
-use crate::io::system::fs::{self, TestTempDir};
+use crate::io::log;
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{execute_update_with, execute_update_with_inspectors};
 
 const CACHE_RECIPE_PSL: &str = "\

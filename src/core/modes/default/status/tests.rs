@@ -8,9 +8,10 @@ use std::fs as std_fs;
 
 use crate::core::config::Config;
 use crate::core::context::Context;
-use crate::core::log::MAX_LOG_MESSAGE_BYTES;
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
-use crate::io::system::fs::{self, TestTempDir};
+use crate::io::log::MAX_LOG_MESSAGE_BYTES;
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
 use super::table::{format_table_row, parse_status_record, update_column_widths};
 use super::{
     ExpectedContainer, MAX_STATUS_RECORDS, build_display_rows, collect_expected_containers,
@@ -98,7 +99,8 @@ fn create_status_workspace(suffix: &str) -> (TestTempDir, Config) {
 fn run_status(context: &Context, ps_output: &str) -> String {
     let mut capture = || Some(String::from(ps_output));
     let mut stdout = Vec::new();
-    execute_with(context, &mut capture, &mut stdout).unwrap();
+    let mut stderr = Vec::new();
+    execute_with(context, &mut capture, &mut stdout, &mut stderr).unwrap();
     String::from_utf8(stdout).unwrap()
 }
 
@@ -122,7 +124,8 @@ fn single_expected_map(
 fn build_display_rows_handles_newline_and_semicolons_in_command_without_row_forgery() {
     let output = "id1\x1fnginx:alpine\x1fsh -c 'a;;;b\nforged_id\x1fimg\x1fcmd\x1fnow\x1fUp\x1f\x1fforged\x1f\x1f0'\x1f2h ago\x1fUp 2h\x1f80/tcp\x1fmy_app\x1fmypod\x1f0\x1e\n";
     let empty = BTreeMap::new();
-    let rows = build_display_rows(output, &empty, &[], &[], true);
+    let (rows, truncated) = build_display_rows(output, &empty, &[], &[], true, true);
+    assert!(!truncated);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "my_app");
     assert!(rows[0].command.contains("a;;;b\nforged_id"));
@@ -154,7 +157,7 @@ fn execute_with_filters_explicit_and_numeric_container_targets() {
 
     let mut capture = || Some(String::from(MOCK_PS_OUTPUT));
     let mut stdout = Vec::new();
-    execute_with(&context, &mut capture, &mut stdout).unwrap();
+    execute_with(&context, &mut capture, &mut stdout, &mut Vec::new()).unwrap();
     let output = String::from_utf8(stdout).unwrap();
 
     assert!(output.contains("TARGET NAME"));
@@ -169,7 +172,13 @@ fn execute_with_filters_explicit_and_numeric_container_targets() {
 
     context.parameters = vec![String::from("recipe_017_container_naming/nonexistent")];
     let mut never_capture = || -> Option<String> { panic!("podman ps should not be called") };
-    let error = execute_with(&context, &mut never_capture, &mut Vec::new()).unwrap_err();
+    let error = execute_with(
+        &context,
+        &mut never_capture,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     match error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
@@ -188,7 +197,13 @@ fn execute_with_filters_explicit_and_numeric_container_targets() {
         ],
     ] {
         context.parameters = mixed;
-        let mixed_error = execute_with(&context, &mut never_capture, &mut Vec::new()).unwrap_err();
+        let mixed_error = execute_with(
+            &context,
+            &mut never_capture,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         match mixed_error {
             PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MixedTargets),
             other => panic!("expected PodError::Cli(MixedTargets), got {other:?}"),
@@ -203,13 +218,19 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     context.config = config;
 
     context.parameters = vec![String::from("unknown_recipe")];
-    assert!(handle(&context).is_err());
+    assert!(handle(&context, &mut Vec::new(), &mut Vec::new()).is_err());
     let mut called = false;
     let mut never_capture = || -> Option<String> {
         called = true;
         None
     };
-    let target_error = execute_with(&context, &mut never_capture, &mut Vec::new()).unwrap_err();
+    let target_error = execute_with(
+        &context,
+        &mut never_capture,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(!called);
     match target_error {
         PodError::Config(config_error) => {
@@ -221,7 +242,13 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     context.parameters = vec![String::from("@all")];
     let mut group_stdout = Vec::new();
     let mut mock_capture = || Some(String::from(MOCK_PS_OUTPUT));
-    execute_with(&context, &mut mock_capture, &mut group_stdout).unwrap();
+    execute_with(
+        &context,
+        &mut mock_capture,
+        &mut group_stdout,
+        &mut Vec::new(),
+    )
+    .unwrap();
     let group_output = String::from_utf8(group_stdout).unwrap();
     assert!(group_output.contains("test_simple_cnt_pod-app-1"));
     assert!(group_output.contains("test_pod-my-db"));
@@ -231,7 +258,13 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     // Invalid recipe renders Recipe Error row and singular inspect hint.
     context.parameters = vec![String::from("invalid_recipe")];
     let mut invalid_stdout = Vec::new();
-    execute_with(&context, &mut mock_capture, &mut invalid_stdout).unwrap();
+    execute_with(
+        &context,
+        &mut mock_capture,
+        &mut invalid_stdout,
+        &mut Vec::new(),
+    )
+    .unwrap();
     let invalid_output = String::from_utf8(invalid_stdout).unwrap();
     assert!(invalid_output.contains("invalid_recipe   Recipe Error"));
     assert!(invalid_output.contains(
@@ -241,14 +274,26 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     // Missing .pod file renders Not Found row without a `pods recipe inspect` hint.
     context.parameters = vec![String::from("missing_recipe")];
     let mut missing_stdout = Vec::new();
-    execute_with(&context, &mut mock_capture, &mut missing_stdout).unwrap();
+    execute_with(
+        &context,
+        &mut mock_capture,
+        &mut missing_stdout,
+        &mut Vec::new(),
+    )
+    .unwrap();
     let missing_output = String::from_utf8(missing_stdout).unwrap();
     assert!(missing_output.contains("missing_recipe   Not Found"));
     assert!(!missing_output.contains("Recipe Error"));
     assert!(!missing_output.contains("pods recipe inspect"));
 
     let mut fail_capture = || -> Option<String> { None };
-    let ps_error = execute_with(&context, &mut fail_capture, &mut Vec::new()).unwrap_err();
+    let ps_error = execute_with(
+        &context,
+        &mut fail_capture,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         ps_error
             .to_string()
@@ -268,6 +313,7 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
         &empty_context,
         &mut unmanaged_only_capture,
         &mut empty_stdout,
+        &mut Vec::new(),
     )
     .unwrap();
     assert_eq!(
@@ -281,31 +327,30 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
         parse_status_record("\x1fimg\x1f\"sh\"\x1fnow\x1fUp\x1f\x1fname\x1fpod\x1f0").is_none()
     );
     assert!(parse_status_record("id\x1fimg\x1f\"sh\"\x1fnow\x1fUp\x1f\x1f\x1fpod\x1f0").is_none());
-    let json_row = parse_status_record(
+    let mut json_row = parse_status_record(
         "id\x1fimg\x1f\"sh -c \\\"a\\u001eb\\u001fc\\u003c\\u003e\\u0026\\uD83D\\uDE00\\\"\"\x1fcreated\x1fstatus\x1fports\x1fname\x1fpod\x1f3",
     )
     .unwrap();
+    json_row.decode_command();
     assert_eq!(json_row.command, "sh -c \"a\x1eb\x1fc<>&\u{1F600}\"");
     assert_eq!(json_row.created, "created");
     assert_eq!(json_row.restarts, "3");
-    assert_eq!(
-        parse_status_record("id\x1fimg\x1f\"\"\x1fnow\x1fUp\x1f\x1fname\x1f\x1f0")
-            .unwrap()
-            .command,
-        ""
-    );
-    assert_eq!(
-        parse_status_record("id\x1fimg\x1f\"bad\\q\"\x1fnow\x1fUp\x1f\x1fname\x1f\x1f0")
-            .unwrap()
-            .command,
-        "\"bad\\q\""
-    );
+    let mut empty_cmd_row =
+        parse_status_record("id\x1fimg\x1f\"\"\x1fnow\x1fUp\x1f\x1fname\x1f\x1f0").unwrap();
+    empty_cmd_row.decode_command();
+    assert_eq!(empty_cmd_row.command, "");
+    let mut invalid_escape_row =
+        parse_status_record("id\x1fimg\x1f\"bad\\q\"\x1fnow\x1fUp\x1f\x1fname\x1f\x1f0").unwrap();
+    invalid_escape_row.decode_command();
+    assert_eq!(invalid_escape_row.command, "\"bad\\q\"");
     let duplicate_ps = "\
 1111\x1fimg\x1f\"sh\"\x1fnow\x1fUp\x1f\x1fcnt\x1fpod\x1f0\x1e\n\
 2222\x1fimg\x1f\"sh\"\x1fnow\x1fUp\x1f\x1fcnt\x1fpod\x1f0\x1e\n";
     let dup_expected = single_expected_map("pod", "cnt", "r/1");
     assert_eq!(
-        build_display_rows(duplicate_ps, &dup_expected, &[], &[], false).len(),
+        build_display_rows(duplicate_ps, &dup_expected, &[], &[], false, false)
+            .0
+            .len(),
         1
     );
 
@@ -325,16 +370,49 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     }
     let oversized_expected = BTreeMap::from([(String::from("pod"), oversized_pod)]);
     let empty_expected = BTreeMap::new();
-    let bounded_ps_rows = build_display_rows(&oversized_ps, &empty_expected, &[], &[], true);
+    let (bounded_ps_rows, ps_truncated) =
+        build_display_rows(&oversized_ps, &empty_expected, &[], &[], true, false);
     assert_eq!(bounded_ps_rows.len(), MAX_STATUS_RECORDS);
-    let bounded_missing_rows = build_display_rows("", &oversized_expected, &[], &[], false);
+    assert!(ps_truncated);
+    let (bounded_missing_rows, missing_truncated) =
+        build_display_rows("", &oversized_expected, &[], &[], false, false);
     assert_eq!(bounded_missing_rows.len(), MAX_STATUS_RECORDS);
+    assert!(missing_truncated);
 
+    // Managed containers take priority over unmanaged rows under --all even when > MAX_STATUS_RECORDS unmanaged rows precede them.
     let single_expected =
         single_expected_map("pod", &format!("cnt_{MAX_STATUS_RECORDS}"), "recipe/1");
-    let found_after_1024 = build_display_rows(&oversized_ps, &single_expected, &[], &[], false);
+    let (found_after_1024, found_truncated) =
+        build_display_rows(&oversized_ps, &single_expected, &[], &[], false, false);
     assert_eq!(found_after_1024.len(), 1);
+    assert!(!found_truncated);
     assert_eq!(found_after_1024[0].status, "Up 1h");
+
+    let (all_prioritized_rows, all_truncated) =
+        build_display_rows(&oversized_ps, &single_expected, &[], &[], true, false);
+    assert_eq!(all_prioritized_rows.len(), MAX_STATUS_RECORDS);
+    assert!(all_truncated);
+    assert!(
+        all_prioritized_rows
+            .iter()
+            .any(|row| row.target_name == "recipe/1"),
+        "status --all must retain managed containers even when unmanaged rows exceed MAX_STATUS_RECORDS"
+    );
+
+    let mut trunc_context = Context::new();
+    trunc_context.flags.set_all(true);
+    let mut trunc_capture = || Some(oversized_ps.clone());
+    let mut trunc_stderr = Vec::new();
+    execute_with(
+        &trunc_context,
+        &mut trunc_capture,
+        &mut Vec::new(),
+        &mut trunc_stderr,
+    )
+    .unwrap();
+    assert!(String::from_utf8(trunc_stderr).unwrap().contains(&format!(
+        "Output truncated to {MAX_STATUS_RECORDS} containers."
+    )));
 
     let oversized_cell = "x".repeat(MAX_LOG_MESSAGE_BYTES + 100);
     let mut widths = [0usize; 1];
@@ -343,7 +421,13 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
     let clamped_cell_row = format_table_row(&[&oversized_cell], &widths);
     assert_eq!(clamped_cell_row.len(), MAX_LOG_MESSAGE_BYTES);
     let clamped_padded_row = format_table_row(&["a", "b"], &[usize::MAX, 1]);
-    assert_eq!(clamped_padded_row.len(), MAX_LOG_MESSAGE_BYTES + 4);
+    assert_eq!(clamped_padded_row, "a");
+    let mut wide_widths = [0usize; 2];
+    update_column_widths(&mut wide_widths, &["中文", "OK"]);
+    update_column_widths(&mut wide_widths, &["abcd", "OK"]);
+    assert_eq!(wide_widths, [4, 2]);
+    assert_eq!(format_table_row(&["中文", "OK"], &wide_widths), "中文   OK");
+    assert_eq!(format_table_row(&["ab", "OK"], &wide_widths), "ab     OK");
     assert_eq!(
         format_table_row(&["ID", "IMAGE"], &[14, 12]),
         "ID               IMAGE"
@@ -364,6 +448,42 @@ fn execute_with_handles_groups_empty_results_bounds_and_errors() {
 }
 
 #[test]
+fn execute_with_keeps_same_container_name_distinct_across_pods() {
+    let temp_dir = TestTempDir::new("status_same_name_pods");
+    let pods_dir = temp_dir.join("pods");
+    let recipes_dir = temp_dir.join("recipes");
+    std_fs::create_dir_all(&pods_dir).unwrap();
+    std_fs::create_dir_all(&recipes_dir).unwrap();
+
+    fs::write_file(
+        &recipes_dir.join("dev.pod"),
+        "pod dev_pod {\n    name \"Dev\"\n    registry docker.io\n}\ncontainer redis {\n    image redis:7\n}\n",
+    )
+    .unwrap();
+    fs::write_file(
+        &recipes_dir.join("staging.pod"),
+        "pod staging_pod {\n    name \"Staging\"\n    registry docker.io\n}\ncontainer redis {\n    image redis:7\n}\n",
+    )
+    .unwrap();
+
+    let mut context = Context::new();
+    context.config.pods.path = pods_dir;
+    context.config.recipes.path = recipes_dir;
+    context.config.recipes.groups.insert(
+        String::from("all"),
+        vec![String::from("dev"), String::from("staging")],
+    );
+    context.flags.set_full(true);
+
+    let output = run_status(
+        &context,
+        "1111aaaa2222\x1fredis:7\x1fredis-server\x1f1h ago\x1fUp 1h\x1f6379/tcp\x1fredis\x1fdev_pod\x1f0\x1e\n",
+    );
+    assert!(output.contains("dev_pod       redis   dev/1         Up 1h"));
+    assert!(output.contains("staging_pod   redis   staging/1     Not Found"));
+}
+
+#[test]
 fn execute_with_renders_filtered_and_full_status_tables_without_trailing_spaces() {
     let (_temp_dir, config) = create_status_workspace("explicit_target");
     let mut context = Context::new();
@@ -377,7 +497,7 @@ fn execute_with_renders_filtered_and_full_status_tables_without_trailing_spaces(
     };
 
     let mut stdout = Vec::new();
-    execute_with(&context, &mut capture, &mut stdout).unwrap();
+    execute_with(&context, &mut capture, &mut stdout, &mut Vec::new()).unwrap();
 
     let output = String::from_utf8(stdout).unwrap();
     let expected_header = "ID             POD                   NAME                        STATUS                 RESTARTS   CREATED       IMAGE\n";
@@ -386,7 +506,7 @@ fn execute_with_renders_filtered_and_full_status_tables_without_trailing_spaces(
 
     context.flags.set_full(true);
     let mut full_stdout = Vec::new();
-    execute_with(&context, &mut capture, &mut full_stdout).unwrap();
+    execute_with(&context, &mut capture, &mut full_stdout, &mut Vec::new()).unwrap();
     assert_eq!(query_count, 2);
     let full_output = String::from_utf8(full_stdout).unwrap();
     let expected_full_header = "ID             POD                   NAME                        TARGET NAME                     STATUS                 RESTARTS   CREATED       IMAGE          COMMAND                  PORTS\n";
@@ -448,40 +568,4 @@ Recipe 'invalid_recipe' has errors! Run 'pods recipe inspect invalid_recipe' for
     );
     assert!(empty_image_output.contains("no_image_cnt"));
     assert!(!empty_image_output.lines().any(|line| line.ends_with(' ')));
-}
-
-#[test]
-fn execute_with_keeps_same_container_name_distinct_across_pods() {
-    let temp_dir = TestTempDir::new("status_same_name_pods");
-    let pods_dir = temp_dir.join("pods");
-    let recipes_dir = temp_dir.join("recipes");
-    std_fs::create_dir_all(&pods_dir).unwrap();
-    std_fs::create_dir_all(&recipes_dir).unwrap();
-
-    fs::write_file(
-        &recipes_dir.join("dev.pod"),
-        "pod dev_pod {\n    name \"Dev\"\n    registry docker.io\n}\ncontainer redis {\n    image redis:7\n}\n",
-    )
-    .unwrap();
-    fs::write_file(
-        &recipes_dir.join("staging.pod"),
-        "pod staging_pod {\n    name \"Staging\"\n    registry docker.io\n}\ncontainer redis {\n    image redis:7\n}\n",
-    )
-    .unwrap();
-
-    let mut context = Context::new();
-    context.config.pods.path = pods_dir;
-    context.config.recipes.path = recipes_dir;
-    context.config.recipes.groups.insert(
-        String::from("all"),
-        vec![String::from("dev"), String::from("staging")],
-    );
-    context.flags.set_full(true);
-
-    let output = run_status(
-        &context,
-        "1111aaaa2222\x1fredis:7\x1fredis-server\x1f1h ago\x1fUp 1h\x1f6379/tcp\x1fredis\x1fdev_pod\x1f0\x1e\n",
-    );
-    assert!(output.contains("dev_pod       redis   dev/1         Up 1h"));
-    assert!(output.contains("staging_pod   redis   staging/1     Not Found"));
 }

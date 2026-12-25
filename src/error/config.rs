@@ -6,10 +6,9 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
-use crate::error::diagnostic::{self, DiagnosticError};
-use crate::error::span;
-use crate::utilities::string;
+use crate::utilities::string::{self, MAX_ERROR_TOKEN_BYTES};
+use super::diagnostic::{self, DiagnosticError};
+use super::span;
 
 /// Configuration semantic validation error (`pods.conf`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -234,7 +233,7 @@ impl Display for ConfigErrorKind {
 
 #[cfg(test)]
 mod tests {
-    use crate::error::MAX_ERROR_TOKEN_BYTES;
+    use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
     use super::{ConfigError, ConfigErrorKind};
 
     #[test]

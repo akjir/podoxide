@@ -107,7 +107,11 @@ fn lifecycle_commands_build_args_and_simulate() {
         restart: "",
         volumes: &[],
     };
-    assert!(!build_container_create_args(&no_restart).contains(&String::from("--restart")));
+    assert!(
+        !build_container_create_args(&no_restart)
+            .iter()
+            .any(|argument| argument == "--restart")
+    );
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

@@ -45,4 +45,4 @@ Load [references/security-and-testing.md](references/security-and-testing.md) fo
 ## 6. Testing & Gates
 Load [references/security-and-testing.md](references/security-and-testing.md) for the full `M-*` edge-case catalog.
 - `P-TEST-MIRROR`, `M-GLOBAL-TEST-LOCK`, `M-EXHAUSTIVE-STATE-TESTS`, `M-FALLBACK-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-DELIM-INJECT-TESTS`, `M-PATH-EDGE-TESTS`, `M-IO-TESTS`: Deterministic parallel-safe mirrored tests; semantic assertions with context strings.
-- **Gates:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (release: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
+- **Gates:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.

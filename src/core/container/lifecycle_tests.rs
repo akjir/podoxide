@@ -4,31 +4,52 @@
 //! Unit tests for container lifecycle execution, pull caching, and stale-container detection in [`super`].
 
 use std::borrow::Cow;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
-use crate::core::log::{self, MAX_LOG_MESSAGE_BYTES};
 use crate::core::pod::Pod;
-use crate::core::update::{ContainerUpdateResult, PullCache, PullRunner, UpdateAction, UpdateRunners};
+use crate::core::update::{
+    ContainerPullRecord, ContainerUpdateResult, PullCache, PullRunner, UpdateAction, UpdateRunners,
+};
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::{PullOutcome, PullResult};
-use super::lifecycle::create_with_pod_check;
+use crate::io::exec::podman::{self, PullOutcome, PullResult};
+use crate::io::log::{self, MAX_LOG_MESSAGE_BYTES};
+use crate::io::system::test_support::BrokenPipeWriter;
+use super::lifecycle::{create_with_pod_check, reload_with_checks};
+use super::validation::resolve_image_reference;
 use super::{
-    Container, VolumeMount, create, create_with, down, down_with, pull, pull_with, pull_with_cache,
-    reload, reload_with, remove, remove_with, resolve_image_reference, restart, restart_with,
-    start, start_with, stop, stop_with, up, up_with, update, update_with, update_with_cache,
+    Container, VolumeMount, create, down, pull_with_cache, reload, remove, restart, start, stop,
+    up, update_with_cache,
 };
 
-fn run_update_no_inspect<P>(
+fn pull_simulated<W: Write, E: Write>(
+    container: &Container,
+    pod: &Pod,
+    indent: &str,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ContainerPullRecord, PodError> {
+    let mut cache = PullCache::new();
+    let mut pull_image = podman::pull_image_with_id;
+    let mut runner = PullRunner {
+        cache: &mut cache,
+        pull_image: &mut pull_image,
+    };
+    pull_with_cache(container, pod, indent, true, &mut runner, stdout, stderr)
+}
+
+fn run_update_no_inspect<W, E, P>(
     container: &Container,
     pod: &Pod,
     pull_image: &mut P,
-    stdout: &mut Vec<u8>,
-    stderr: &mut Vec<u8>,
+    stdout: &mut W,
+    stderr: &mut E,
 ) -> Result<ContainerUpdateResult, PodError>
 where
-    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullResult, PodError>,
+    W: Write,
+    E: Write,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     let mut cache = PullCache::new();
     let mut no_container = |_: &str| None;
@@ -42,21 +63,9 @@ where
     update_with_cache(container, pod, true, &mut runners, stdout, stderr)
 }
 
-struct BrokenPipeWriter;
-
-impl Write for BrokenPipeWriter {
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-
-    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-}
-
 #[test]
 fn container_lifecycle_commands_and_simulation() {
-    let mut pod = Pod::new();
+    let mut pod = Pod::default();
     pod.id = String::from("commandos");
     pod.name = String::from("Commandos");
     pod.path = PathBuf::from("/my_pod_path");
@@ -96,29 +105,29 @@ fn container_lifecycle_commands_and_simulation() {
     );
     container.registry.clear();
     assert!(matches!(
-        resolve_image_reference(&container, &Pod::new()),
+        resolve_image_reference(&container, &Pod::default()),
         Cow::Borrowed("squad:1998")
     ));
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     assert_eq!(
-        create_with(&container, &pod, true, &mut stdout, &mut stderr).unwrap(),
+        create(&container, &pod, true, &mut stdout, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        start_with(&container, true, &mut stdout, &mut stderr).unwrap(),
+        start(&container, true, &mut stdout, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        stop_with(&container, true, &mut stdout, &mut stderr).unwrap(),
+        stop(&container, true, &mut stdout, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        remove_with(&container, true, &mut stdout, &mut stderr).unwrap(),
+        remove(&container, true, &mut stdout, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
-    let pull_record = pull_with(&container, &pod, "", true, &mut stdout, &mut stderr).unwrap();
+    let pull_record = pull_simulated(&container, &pod, "", &mut stdout, &mut stderr).unwrap();
     assert_eq!(pull_record.outcome, PullOutcome::Simulated);
     assert_eq!(pull_record.container_name, "commandos-1");
     assert_eq!(pull_record.image, "bel.io/squad:1998");
@@ -144,50 +153,58 @@ fn container_lifecycle_commands_and_simulation() {
     );
     assert!(stderr.is_empty());
 
-    let mut existing_pod = Pod::new();
+    let mut existing_pod = Pod::default();
     existing_pod.id = String::from("existing_pod");
     existing_pod.name = String::from("Existing Pod");
     existing_pod.path = PathBuf::from("/my_pod_path");
     existing_pod.registry = String::from("bel.io");
-    let mut existing_out = Vec::new();
+    let mut existing_output = Vec::new();
     assert_eq!(
         create_with_pod_check(
             &container,
             &existing_pod,
             true,
             |_| true,
-            &mut existing_out,
+            &mut existing_output,
             &mut stderr,
         )
         .unwrap(),
         ExecOutcome::Succeeded
     );
-    let existing_lines: Vec<&str> = std::str::from_utf8(&existing_out)
+    let existing_lines: Vec<&str> = std::str::from_utf8(&existing_output)
         .unwrap()
         .lines()
         .collect();
     assert_eq!(existing_lines.len(), 2);
     assert_eq!(existing_lines[0], "Create container 'commandos-1':");
 
-    let mut composite_out = Vec::new();
+    let mut composite_output = Vec::new();
     assert_eq!(
-        up_with(&container, &pod, true, &mut composite_out, &mut stderr).unwrap(),
+        up(&container, &pod, true, &mut composite_output, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        down_with(&container, true, &mut composite_out, &mut stderr).unwrap(),
+        down(&container, true, &mut composite_output, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        restart_with(&container, true, &mut composite_out, &mut stderr).unwrap(),
+        restart(&container, true, &mut composite_output, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
     assert_eq!(
-        reload_with(&container, &pod, true, &mut composite_out, &mut stderr).unwrap(),
+        reload(&container, &pod, true, &mut composite_output, &mut stderr).unwrap(),
         ExecOutcome::Succeeded
     );
-    update_with(&container, &pod, true, &mut composite_out, &mut stderr).unwrap();
-    let composite_lines: Vec<&str> = std::str::from_utf8(&composite_out)
+    let mut simulated_pull = podman::pull_image_with_id;
+    run_update_no_inspect(
+        &container,
+        &pod,
+        &mut simulated_pull,
+        &mut composite_output,
+        &mut stderr,
+    )
+    .unwrap();
+    let composite_lines: Vec<&str> = std::str::from_utf8(&composite_output)
         .unwrap()
         .lines()
         .collect();
@@ -201,42 +218,83 @@ fn container_lifecycle_commands_and_simulation() {
         host_dir: String::from("./my host"),
         options: String::from("ro"),
     }];
-    let mut spaced_out = Vec::new();
-    reload_with(
+    let mut spaced_output = Vec::new();
+    reload(
         &spaced_container,
         &spaced_pod,
         true,
-        &mut spaced_out,
+        &mut spaced_output,
         &mut stderr,
     )
     .unwrap();
     assert!(
-        String::from_utf8(spaced_out)
+        String::from_utf8(spaced_output)
             .unwrap()
             .contains("--volume '/pods/my pod/my host:/container/my dir:ro'")
     );
+}
 
+#[test]
+fn container_reload_with_checks_skips_absent_container_and_existing_pod() {
+    let mut pod = Pod::default();
+    pod.id = String::from("app_pod");
+    pod.name = String::from("App Pod");
+    pod.path = PathBuf::from("/pods/app_pod");
+
+    let mut container = Container::new();
+    container.name = String::from("app_pod-web");
+    container.image = String::from("alpine:latest");
+
+    let mut absent_output = Vec::new();
+    let mut absent_stderr = Vec::new();
     assert_eq!(
-        create(&container, &pod, true).unwrap(),
+        reload_with_checks(
+            &container,
+            &pod,
+            true,
+            |_| false,
+            |_| false,
+            &mut absent_output,
+            &mut absent_stderr,
+        )
+        .unwrap(),
         ExecOutcome::Succeeded
     );
-    assert_eq!(start(&container, true).unwrap(), ExecOutcome::Succeeded);
-    assert_eq!(stop(&container, true).unwrap(), ExecOutcome::Succeeded);
-    assert_eq!(remove(&container, true).unwrap(), ExecOutcome::Succeeded);
-    assert!(pull(&container, &pod, true).is_ok());
-    assert_eq!(up(&container, &pod, true).unwrap(), ExecOutcome::Succeeded);
-    assert_eq!(down(&container, true).unwrap(), ExecOutcome::Succeeded);
-    assert_eq!(restart(&container, true).unwrap(), ExecOutcome::Succeeded);
+    let absent_text = String::from_utf8(absent_output).unwrap();
+    assert!(!absent_text.contains("podman stop"));
+    assert!(!absent_text.contains("podman rm"));
+    assert!(absent_text.contains("podman pod create --name app_pod"));
+    assert!(absent_text.contains("podman create --name app_pod-web"));
+    assert!(absent_text.contains("podman start app_pod-web"));
+    assert!(absent_stderr.is_empty());
+
+    let mut existing_pod_output = Vec::new();
+    let mut existing_pod_stderr = Vec::new();
     assert_eq!(
-        reload(&container, &pod, true).unwrap(),
+        reload_with_checks(
+            &container,
+            &pod,
+            true,
+            |_| false,
+            |_| true,
+            &mut existing_pod_output,
+            &mut existing_pod_stderr,
+        )
+        .unwrap(),
         ExecOutcome::Succeeded
     );
-    assert!(update(&container, &pod, true).is_ok());
+    let existing_pod_text = String::from_utf8(existing_pod_output).unwrap();
+    assert!(!existing_pod_text.contains("podman stop"));
+    assert!(!existing_pod_text.contains("podman rm"));
+    assert!(!existing_pod_text.contains("podman pod create"));
+    assert!(existing_pod_text.contains("podman create --name app_pod-web"));
+    assert!(existing_pod_text.contains("podman start app_pod-web"));
+    assert!(existing_pod_stderr.is_empty());
 }
 
 #[test]
 fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
-    let mut pod = Pod::new();
+    let mut pod = Pod::default();
     pod.id = String::from("db_pod");
     pod.path = PathBuf::from("/pods/db_pod");
     pod.registry = String::from("docker.io");
@@ -248,17 +306,17 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
     let mut up_to_date_pull = |_: &str,
                                prefix: &str,
                                _: bool,
-                               out: &mut Vec<u8>,
+                               output: &mut Vec<u8>,
                                _: &mut Vec<u8>|
      -> Result<PullResult, PodError> {
-        log::write_print(out, &format!("{prefix}Up to date."));
+        log::write_print(output, &format!("{prefix}Up to date."));
         Ok(PullResult::from_outcome(PullOutcome::UpToDate))
     };
 
     // Container running sha256:old while pulled image is sha256:new -> detected as stale & reloaded.
     let mut stale_cache = PullCache::new();
-    let mut stale_out = Vec::new();
-    let mut stale_err = Vec::new();
+    let mut stale_output = Vec::new();
+    let mut stale_stderr = Vec::new();
     let mut query_stale_container = |name: &str| {
         assert_eq!(name, "db_pod-db");
         Some(String::from("sha256:old"))
@@ -278,22 +336,22 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
         &pod,
         true,
         &mut stale_runners,
-        &mut stale_out,
-        &mut stale_err,
+        &mut stale_output,
+        &mut stale_stderr,
     )
     .unwrap();
     assert_eq!(stale_result.action, UpdateAction::Reloaded);
     assert_eq!(stale_result.record.outcome, PullOutcome::Updated);
-    let stale_text = String::from_utf8(stale_out).unwrap();
+    let stale_text = String::from_utf8(stale_output).unwrap();
     let notice = "Container 'db_pod-db' is running an older image; reloading.";
-    let notice_pos = stale_text
+    let notice_position = stale_text
         .find(notice)
         .expect("expected stale-container notice before reload");
-    let stop_pos = stale_text
+    let stop_position = stale_text
         .find("Stop container 'db_pod-db':")
         .expect("expected Stop container output");
     assert!(
-        notice_pos < stop_pos,
+        notice_position < stop_position,
         "stale notice must appear before reload output:\n{stale_text}"
     );
     assert!(stale_text.contains("Create container 'db_pod-db':\n"));
@@ -301,15 +359,15 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
 
     // Container running sha256:new matching pulled image sha256:new -> UpToDate, no reload.
     let mut current_cache = PullCache::new();
-    let mut current_out = Vec::new();
-    let mut current_err = Vec::new();
+    let mut current_output = Vec::new();
+    let mut current_stderr = Vec::new();
     let mut current_pull = |_: &str,
                             prefix: &str,
                             _: bool,
-                            out: &mut Vec<u8>,
+                            output: &mut Vec<u8>,
                             _: &mut Vec<u8>|
      -> Result<PullResult, PodError> {
-        log::write_print(out, &format!("{prefix}Up to date."));
+        log::write_print(output, &format!("{prefix}Up to date."));
         Ok(PullResult::new(
             PullOutcome::UpToDate,
             Some(String::from("sha256:new")),
@@ -329,20 +387,20 @@ fn container_update_detects_stale_image_on_pre_pulled_up_to_date() {
         &pod,
         true,
         &mut current_runners,
-        &mut current_out,
-        &mut current_err,
+        &mut current_output,
+        &mut current_stderr,
     )
     .unwrap();
     assert_eq!(current_result.action, UpdateAction::UpToDate);
     assert_eq!(current_result.record.outcome, PullOutcome::UpToDate);
-    let current_text = String::from_utf8(current_out).unwrap();
+    let current_text = String::from_utf8(current_output).unwrap();
     assert!(current_text.contains("Container 'db_pod-db' is up to date."));
     assert!(!current_text.contains("Stop container 'db_pod-db'"));
 }
 
 #[test]
 fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
-    let mut pod = Pod::new();
+    let mut pod = Pod::default();
     pod.id = String::from("app_pod");
     pod.path = PathBuf::from("/pods/app_pod");
 
@@ -352,7 +410,7 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
 
     let mut broken_stdout = BrokenPipeWriter;
     let mut stderr = Vec::new();
-    assert!(pull_with(&container, &pod, "", true, &mut broken_stdout, &mut stderr).is_ok());
+    assert!(pull_simulated(&container, &pod, "", &mut broken_stdout, &mut stderr).is_ok());
 
     let mut injected = Container::new();
     injected.name = format!("bad\x1b[31m\n\u{202E}{}", "a".repeat(MAX_LOG_MESSAGE_BYTES));
@@ -360,34 +418,34 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
 
     let mut captured_stdout = Vec::new();
     let update_error =
-        pull_with(&injected, &pod, "", true, &mut captured_stdout, &mut stderr).unwrap_err();
+        pull_simulated(&injected, &pod, "", &mut captured_stdout, &mut stderr).unwrap_err();
     assert!(captured_stdout.is_empty());
     let formatted_error = update_error.to_string();
     assert!(!formatted_error.contains('\x1b'));
     assert!(!formatted_error.contains('\u{202E}'));
     assert_eq!(formatted_error.lines().count(), 1);
 
-    let mut unchanged_out = Vec::new();
+    let mut unchanged_output = Vec::new();
     let mut up_to_date_pull = |_: &str,
                                prefix: &str,
                                _: bool,
-                               out: &mut Vec<u8>,
+                               output: &mut Vec<u8>,
                                _: &mut Vec<u8>|
      -> Result<PullResult, PodError> {
-        log::write_print(out, &format!("{prefix}Up to date."));
+        log::write_print(output, &format!("{prefix}Up to date."));
         Ok(PullResult::from_outcome(PullOutcome::UpToDate))
     };
     let up_to_date_result = run_update_no_inspect(
         &container,
         &pod,
         &mut up_to_date_pull,
-        &mut unchanged_out,
+        &mut unchanged_output,
         &mut stderr,
     )
     .unwrap();
     assert_eq!(up_to_date_result.action, UpdateAction::UpToDate);
     assert_eq!(
-        String::from_utf8(unchanged_out)
+        String::from_utf8(unchanged_output)
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
@@ -397,27 +455,27 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
         ]
     );
 
-    let mut failed_out = Vec::new();
+    let mut failed_output = Vec::new();
     let mut failed_pull = |_: &str,
                            prefix: &str,
                            _: bool,
-                           out: &mut Vec<u8>,
+                           output: &mut Vec<u8>,
                            _: &mut Vec<u8>|
      -> Result<PullResult, PodError> {
-        log::write_print(out, &format!("{prefix}Failed."));
+        log::write_print(output, &format!("{prefix}Failed."));
         Ok(PullResult::from_outcome(PullOutcome::Failed))
     };
     let failed_result = run_update_no_inspect(
         &container,
         &pod,
         &mut failed_pull,
-        &mut failed_out,
+        &mut failed_output,
         &mut stderr,
     )
     .unwrap();
     assert_eq!(failed_result.action, UpdateAction::Failed);
     assert_eq!(
-        String::from_utf8(failed_out)
+        String::from_utf8(failed_output)
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
@@ -427,7 +485,7 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
         ]
     );
 
-    let mut direct_out = Vec::new();
+    let mut direct_output = Vec::new();
     let mut direct_cache = PullCache::new();
     let mut direct_runner = PullRunner {
         cache: &mut direct_cache,
@@ -439,37 +497,40 @@ fn container_update_with_sanitizes_errors_and_tolerates_broken_pipe() {
         "  ",
         true,
         &mut direct_runner,
-        &mut direct_out,
+        &mut direct_output,
         &mut stderr,
     )
     .unwrap();
     assert_eq!(pull_only.outcome, PullOutcome::Failed);
     assert!(
-        String::from_utf8(direct_out)
+        String::from_utf8(direct_output)
             .unwrap()
             .starts_with("  Trying to pull alpine:latest (app_1): ")
     );
 
-    let mut changed_out = Vec::new();
+    let mut changed_output = Vec::new();
     let mut updated_pull = |_: &str,
                             prefix: &str,
                             _: bool,
-                            out: &mut Vec<u8>,
+                            output: &mut Vec<u8>,
                             _: &mut Vec<u8>|
      -> Result<PullResult, PodError> {
-        log::write_print(out, &format!("{prefix}Updated."));
+        log::write_print(output, &format!("{prefix}Updated."));
         Ok(PullResult::from_outcome(PullOutcome::Updated))
     };
     let changed_result = run_update_no_inspect(
         &container,
         &pod,
         &mut updated_pull,
-        &mut changed_out,
+        &mut changed_output,
         &mut stderr,
     )
     .unwrap();
     assert_eq!(changed_result.action, UpdateAction::Reloaded);
-    let changed_lines: Vec<&str> = std::str::from_utf8(&changed_out).unwrap().lines().collect();
+    let changed_lines: Vec<&str> = std::str::from_utf8(&changed_output)
+        .unwrap()
+        .lines()
+        .collect();
     assert!(changed_lines.contains(&"Stop container 'app_1':"));
     assert!(changed_lines.contains(&"Create container 'app_1':"));
     assert!(changed_lines.contains(&"Start container 'app_1':"));

@@ -11,6 +11,8 @@ use crate::utilities::string;
 
 /// ASCII Unit Separator (`0x1F`) delimiting fields in Podman `--format` query records.
 pub const FIELD_DELIMITER: char = '\x1f';
+/// ASCII Record Separator (`0x1E`) terminating records in Podman `--format` query output.
+pub const RECORD_DELIMITER: char = '\x1e';
 /// Format template passed to `podman images --format`.
 const IMAGES_FORMAT: &str = r#"{{.ID}}{{"\x1f"}}{{.Id}}{{"\x1f"}}{{.Repository}}{{"\x1f"}}{{.Tag}}{{"\x1f"}}{{.Size}}{{"\x1f"}}{{.Created}}{{"\x1e"}}"#;
 /// Maximum number of container or image records collected during in-use image queries.
@@ -25,8 +27,6 @@ const MIN_PODMAN_MAJOR: u32 = 5;
 const MIN_PODMAN_MINOR: u32 = 8;
 /// Format template passed to `podman ps -a --format`.
 const PS_FORMAT: &str = r#"{{.ID}}{{"\x1f"}}{{.Image}}{{"\x1f"}}{{json .Command}}{{"\x1f"}}{{.CreatedAt}}{{"\x1f"}}{{.Status}}{{"\x1f"}}{{.Ports}}{{"\x1f"}}{{.Names}}{{"\x1f"}}{{.PodName}}{{"\x1f"}}{{.Restarts}}{{"\x1e"}}"#;
-/// ASCII Record Separator (`0x1E`) terminating records in Podman `--format` query output.
-pub const RECORD_DELIMITER: char = '\x1e';
 
 /// Runtime existence and execution state of a Podman container.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +39,8 @@ pub enum ContainerState {
 /// Executes `podman --version` and evaluates whether the installed Podman CLI is version 5.8.0 or higher.
 #[must_use]
 pub fn check_version() -> bool {
-    let Some(output) = super::run_podman_capture(&["--version"]) else {
+    let Some(output) = super::run_podman_capture_bounded(&["--version"], MAX_VERSION_OUTPUT_BYTES)
+    else {
         return false;
     };
     is_supported_version(&output)
@@ -49,12 +50,6 @@ pub fn check_version() -> bool {
 #[must_use]
 pub fn container_exists(container_name: &str) -> bool {
     container_exists_with(container_name, &mut super::run_podman_capture)
-}
-
-/// Executes `podman container inspect -f '{{.State.Status}}' <container_name>` and returns `true` when the container is running.
-#[must_use]
-pub fn container_running(container_name: &str) -> bool {
-    container_running_with(container_name, &mut super::run_podman_capture)
 }
 
 /// Executes `podman container inspect -f '{{.State.Status}}' <container_name>` once and classifies the container as [`ContainerState::Running`], [`ContainerState::NotRunning`], or [`ContainerState::NotFound`].
@@ -122,15 +117,6 @@ where
         return false;
     }
     capture(&["container", "exists", container_name]).is_some()
-}
-
-/// Evaluates whether `container_name` is running via `capture`, supporting unmanaged container names.
-#[must_use]
-fn container_running_with<F>(container_name: &str, capture: &mut F) -> bool
-where
-    F: FnMut(&[&str]) -> Option<String>,
-{
-    container_state_with(container_name, capture) == ContainerState::Running
 }
 
 /// Inspects `container_name` via `capture` in a single query, distinguishing running, stopped, and missing containers.

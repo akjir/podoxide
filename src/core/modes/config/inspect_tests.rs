@@ -8,10 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use crate::core::config::Config;
+use crate::core::config::{Config, MAX_GROUP_EXPANSION_DEPTH};
 use crate::core::context::Context;
 use crate::error::PodError;
-use crate::io::system::fs::{self, TestTempDir};
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{MAX_GROUP_OUTPUT_LINES, build_groups_state, handle, inspect_with};
 
 const VALID_RECIPE: &str = "\
@@ -24,6 +25,35 @@ container *app {
     image alpine:latest
 }
 ";
+
+#[test]
+fn build_groups_state_bounds_deep_group_chains_at_max_expansion_depth() {
+    let mut config = Config::new();
+    for index in 0..=(MAX_GROUP_EXPANSION_DEPTH + 4) {
+        config
+            .recipes
+            .groups
+            .insert(format!("d{index:03}"), vec![format!("@d{:03}", index + 1)]);
+    }
+    config.recipes.groups.insert(
+        format!("d{:03}", MAX_GROUP_EXPANSION_DEPTH + 5),
+        vec![String::from("deep_leaf")],
+    );
+
+    let state = build_groups_state(&config);
+    assert!(state.depth_truncated);
+    assert!(!state.lines_truncated);
+    assert!(state.referenced_recipes.contains("deep_leaf"));
+
+    let mut stdout = Vec::new();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
+    let output = String::from_utf8(stdout).unwrap();
+    assert!(output.contains("[MAX DEPTH]\n"));
+    assert!(
+        !output.contains("output truncated at 4096 lines"),
+        "depth-only truncation must not emit line-limit notice:\n{output}"
+    );
+}
 
 #[test]
 fn inspect_with_clamps_diamond_group_dag_output_emits_truncation_notice_and_validates_recipes() {
@@ -48,12 +78,12 @@ fn inspect_with_clamps_diamond_group_dag_output_emits_truncation_notice_and_vali
 
     let state = build_groups_state(&config);
     assert_eq!(state.output_lines.len(), MAX_GROUP_OUTPUT_LINES);
-    assert!(state.truncated);
+    assert!(state.lines_truncated);
     assert!(state.referenced_recipes.contains("leaf_recipe"));
     assert!(state.missing_recipes.contains("leaf_recipe"));
 
     let mut stdout = Vec::new();
-    inspect_with(&config, &mut stdout).unwrap();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
     let output = String::from_utf8(stdout).unwrap();
     assert!(output.contains("  Pods:         -"));
     assert!(output.contains("[NOT SET]\n"));
@@ -89,7 +119,7 @@ fn inspect_with_displays_settings_directories_and_clean_config() {
         .insert(String::from("all"), vec![String::from("app_one")]);
 
     let mut stdout = Vec::new();
-    inspect_with(&config, &mut stdout).unwrap();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
     let output = String::from_utf8(stdout).unwrap();
 
     assert!(output.contains("Configuration: "));
@@ -106,7 +136,15 @@ fn inspect_with_displays_settings_directories_and_clean_config() {
 
     let mut context = Context::new();
     context.config = config;
-    assert!(handle(&context).is_ok());
+    context.config.simulate = false;
+    context.flags.set_simulate(true);
+    let mut flag_stdout = Vec::new();
+    handle(&context, &mut flag_stdout).unwrap();
+    let flag_output = String::from_utf8(flag_stdout).unwrap();
+    assert!(
+        flag_output.contains("  Simulate:     true\n"),
+        "CLI --simulate flag must override config.simulate=false in config inspect:\n{flag_output}"
+    );
 }
 
 #[test]
@@ -143,7 +181,7 @@ recipes {
     config.recipes.path = recipes_dir;
 
     let mut stdout = Vec::new();
-    inspect_with(&config, &mut stdout).unwrap();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
     let output = String::from_utf8(stdout).unwrap();
 
     assert!(!output.lines().any(|line| line == "    "));
@@ -178,7 +216,7 @@ fn inspect_with_handles_missing_invalid_directories_empty_editor_and_singular_wa
     let mut config = Config::new();
     config.editor = String::new();
     config.path = PathBuf::new();
-    config.pods.path = PathBuf::from("/pods");
+    config.pods.path = temp_dir.join("nonexistent_pods");
     config.recipes.path = recipes_dir.clone();
     config.recipes.groups.insert(
         String::from("all"),
@@ -186,13 +224,19 @@ fn inspect_with_handles_missing_invalid_directories_empty_editor_and_singular_wa
     );
 
     let mut stdout = Vec::new();
-    inspect_with(&config, &mut stdout).unwrap();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
     let output = String::from_utf8(stdout).unwrap();
 
     assert!(output.contains("Configuration: \n"));
     assert!(output.contains("  Editor:       -\n"));
-    assert!(output.contains("  Pods:"));
-    assert!(output.contains("[NOT FOUND]\n"));
+    let pods_line = output
+        .lines()
+        .find(|line| line.starts_with("  Pods:"))
+        .expect("Pods directory line must be rendered");
+    assert!(
+        pods_line.ends_with("[NOT FOUND]"),
+        "expected missing pods.path line to end with [NOT FOUND], got {pods_line:?}"
+    );
     assert!(output.contains("[OK, 1 known and 1 unreferenced recipe found]\n"));
     assert!(output.contains("    ├── missing_one                         [NOT FOUND]\n"));
     assert!(output.contains("    └── broken_one                          [ERROR]\n"));
@@ -209,7 +253,7 @@ fn inspect_with_handles_missing_invalid_directories_empty_editor_and_singular_wa
     // Nonexistent recipes.path renders [NOT FOUND].
     config.recipes.path = temp_dir.join("nonexistent_recipes");
     let mut missing_recipes_dir_out = Vec::new();
-    inspect_with(&config, &mut missing_recipes_dir_out).unwrap();
+    inspect_with(&config, config.simulate, &mut missing_recipes_dir_out).unwrap();
     let missing_dir_text = String::from_utf8(missing_recipes_dir_out).unwrap();
     assert!(missing_dir_text.contains("Recipes:"));
     assert!(missing_dir_text.contains("[NOT FOUND]\n"));
@@ -218,7 +262,7 @@ fn inspect_with_handles_missing_invalid_directories_empty_editor_and_singular_wa
     // Invalid recipes.path containing `..` is rejected via is_valid_directory and never listed.
     config.recipes.path = recipes_dir.join("..").join("recipes");
     let mut bad_path_out = Vec::new();
-    inspect_with(&config, &mut bad_path_out).unwrap();
+    inspect_with(&config, config.simulate, &mut bad_path_out).unwrap();
     let bad_path_text = String::from_utf8(bad_path_out).unwrap();
     assert!(bad_path_text.contains("[NOT FOUND]\n"));
     assert!(!bad_path_text.contains("[OK, "));
@@ -231,7 +275,7 @@ fn inspect_with_handles_missing_invalid_directories_empty_editor_and_singular_wa
     let blocked = std_fs::read_dir(&unreadable_dir).is_err();
     config.recipes.path = unreadable_dir.clone();
     let mut error_out = Vec::new();
-    let error_result = inspect_with(&config, &mut error_out);
+    let error_result = inspect_with(&config, config.simulate, &mut error_out);
     std_fs::set_permissions(&unreadable_dir, std_fs::Permissions::from_mode(0o700)).unwrap();
     if blocked {
         assert!(matches!(error_result, Err(PodError::Io(_))));
@@ -298,7 +342,7 @@ fn inspect_with_renders_tree_hierarchy_cyclic_and_missing_groups_and_plural_summ
         .insert(String::from("web"), vec![String::from("frontend")]);
 
     let mut stdout = Vec::new();
-    inspect_with(&config, &mut stdout).unwrap();
+    inspect_with(&config, config.simulate, &mut stdout).unwrap();
     let output = String::from_utf8(stdout).unwrap();
 
     assert!(

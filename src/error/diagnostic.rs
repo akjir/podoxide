@@ -8,8 +8,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write};
 use std::iter;
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
-use crate::utilities::string;
+use crate::utilities::string::{self, MAX_ERROR_TOKEN_BYTES};
 
 /// Ellipsis inserted during middle-truncation of long I/O error messages.
 const IO_ERROR_ELLIPSIS: &str = "...";
@@ -212,6 +211,9 @@ fn write_sanitized_carets(formatter: &mut Formatter<'_>, carets: &str) -> fmt::R
         }
         return formatter.write_char('^');
     }
+    if clamped.bytes().all(|byte| byte == b' ' || byte == b'^') {
+        return formatter.write_str(clamped);
+    }
     for character in clamped.chars() {
         let safe = if character == '^' { '^' } else { ' ' };
         formatter.write_char(safe)?;
@@ -221,6 +223,9 @@ fn write_sanitized_carets(formatter: &mut Formatter<'_>, carets: &str) -> fmt::R
 
 /// Writes every character of `slice` to `formatter` sanitized via [`string::sanitize_char`].
 fn write_sanitized_slice(formatter: &mut Formatter<'_>, slice: &str) -> fmt::Result {
+    if !string::contains_control_or_bidi(slice) {
+        return formatter.write_str(slice);
+    }
     for character in slice.chars() {
         formatter.write_char(string::sanitize_char(character))?;
     }
@@ -232,7 +237,7 @@ mod tests {
     use std::borrow::Cow;
     use std::error::Error;
 
-    use crate::error::MAX_ERROR_TOKEN_BYTES;
+    use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
     use super::{DiagnosticError, build_caret_annotation};
 
     #[test]

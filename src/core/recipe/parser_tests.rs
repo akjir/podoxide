@@ -12,6 +12,29 @@ use crate::core::pod::Pod;
 use crate::error::{PodError, PslErrorKind, RecipeErrorKind};
 use super::{Recipe, validation};
 
+fn assert_option_quoting_variant(config: &Config, option_line: &str, expected_command: &str) {
+    let input = format!(
+        "\
+pod buci {{
+    name     \"Buci\"
+    path     /pods/buci
+    registry docker.io
+}}
+container *cache {{
+    restart never
+    image   valkey/valkey:9
+    {option_line}
+}}
+"
+    );
+    let mut recipe = Recipe::from_str(&input).unwrap();
+    validation::validate_recipe_inner(&mut recipe, config, "buci").unwrap();
+    assert_eq!(
+        simulate_container_create(&recipe.containers[0], &recipe.pod),
+        expected_command
+    );
+}
+
 fn assert_recipe_error(input: &str, expected_kind: RecipeErrorKind) {
     let error = Recipe::from_str(input).unwrap_err();
     match error {
@@ -27,9 +50,10 @@ fn assert_recipe_error(input: &str, expected_kind: RecipeErrorKind) {
 fn simulate_container_create(container: &Container, pod: &Pod) -> String {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    pod.ensure_created_with(true, |_| true, &mut stdout, &mut stderr)
+    pod.validate_create().unwrap();
+    pod.ensure_created_validated(true, |_| true, &mut stdout, &mut stderr)
         .unwrap();
-    container::create_with(container, pod, true, &mut stdout, &mut stderr).unwrap();
+    assert!(container::create_validated(container, pod, true, &mut stdout, &mut stderr).is_ok());
     assert!(stderr.is_empty());
     String::from_utf8(stdout)
         .unwrap()
@@ -42,7 +66,9 @@ fn simulate_container_create(container: &Container, pod: &Pod) -> String {
 fn simulate_pod_create(pod: &Pod) -> String {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    pod.create_with(true, &mut stdout, &mut stderr).unwrap();
+    pod.validate_create().unwrap();
+    pod.create_validated(true, &mut stdout, &mut stderr)
+        .unwrap();
     assert!(stderr.is_empty());
     String::from_utf8(stdout)
         .unwrap()
@@ -55,57 +81,29 @@ fn simulate_pod_create(pod: &Pod) -> String {
 #[test]
 fn parse_and_build_args_for_all_option_quoting_variants() {
     let config = Config::new();
-    for option_line in [
+    let equals_option_lines = [
         "option   \"--health-cmd='redis-cli ping | grep -q PONG || exit 1'\"",
         "option   '--health-cmd=\"redis-cli ping | grep -q PONG || exit 1\"'",
         "option   --health-cmd='redis-cli ping | grep -q PONG || exit 1'",
         "option   --health-cmd=\"redis-cli ping | grep -q PONG || exit 1\"",
-    ] {
-        let input = format!(
-            "\
-pod buci {{
-    name     \"Buci\"
-    path     /pods/buci
-    registry docker.io
-}}
-container *cache {{
-    restart never
-    image   valkey/valkey:9
-    {option_line}
-}}
-"
-        );
-        let mut recipe = Recipe::from_str(&input).unwrap();
-        validation::validate_recipe_inner(&mut recipe, &config, "buci").unwrap();
-        assert_eq!(
-            simulate_container_create(&recipe.containers[0], &recipe.pod),
-            "podman create --name buci-cache --pod buci --restart never '--health-cmd=redis-cli ping | grep -q PONG || exit 1' docker.io/valkey/valkey:9"
+    ];
+    for option_line in equals_option_lines {
+        assert_option_quoting_variant(
+            &config,
+            option_line,
+            "podman create --name buci-cache --pod buci --restart never '--health-cmd=redis-cli ping | grep -q PONG || exit 1' docker.io/valkey/valkey:9",
         );
     }
 
-    for option_line in [
+    let spaced_option_lines = [
         "option   --health-cmd 'redis-cli ping | grep -q PONG || exit 1'",
         "option   --health-cmd \"redis-cli ping | grep -q PONG || exit 1\"",
-    ] {
-        let input = format!(
-            "\
-pod buci {{
-    name     \"Buci\"
-    path     /pods/buci
-    registry docker.io
-}}
-container *cache {{
-    restart never
-    image   valkey/valkey:9
-    {option_line}
-}}
-"
-        );
-        let mut recipe = Recipe::from_str(&input).unwrap();
-        validation::validate_recipe_inner(&mut recipe, &config, "buci").unwrap();
-        assert_eq!(
-            simulate_container_create(&recipe.containers[0], &recipe.pod),
-            "podman create --name buci-cache --pod buci --restart never --health-cmd 'redis-cli ping | grep -q PONG || exit 1' docker.io/valkey/valkey:9"
+    ];
+    for option_line in spaced_option_lines {
+        assert_option_quoting_variant(
+            &config,
+            option_line,
+            "podman create --name buci-cache --pod buci --restart never --health-cmd 'redis-cli ping | grep -q PONG || exit 1' docker.io/valkey/valkey:9",
         );
     }
 

@@ -8,6 +8,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use self::common::TestWorkspace;
 
@@ -58,6 +59,45 @@ fn assert_debug_custom_config_outputs(workspace: &TestWorkspace) {
         simulated_prune.stdout,
         "Prune images:\npodman image prune -f\n"
     );
+}
+
+fn assert_only_version_logged(log_file: &Path, arguments: &[&str]) {
+    let logged = fs::read_to_string(log_file).unwrap_or_default();
+    for line in logged.lines() {
+        assert_eq!(
+            line, "--version",
+            "simulated invocation {arguments:?} must not execute podman {line:?}"
+        );
+    }
+}
+
+fn assert_simulated_stdout_matrix(
+    workspace: &TestWorkspace,
+    cases: &[(&[&str], &str)],
+    expected_stderr: &str,
+) {
+    let log_file = workspace.dir().join("simulate_podman.log");
+    let log_path = log_file.to_string_lossy().into_owned();
+    for (arguments, expected_stdout) in cases {
+        let _ = fs::remove_file(&log_file);
+        let output = workspace.run_pods_with_env(arguments, b"", &[("MOCK_PODMAN_LOG", &log_path)]);
+        assert!(
+            output.success,
+            "expected {arguments:?} to succeed: {}",
+            output.stderr
+        );
+        assert_eq!(
+            output.stderr, expected_stderr,
+            "unexpected stderr for {arguments:?}"
+        );
+        assert!(
+            output.stdout.contains(expected_stdout),
+            "expected {expected_stdout:?} in stdout for {arguments:?}, got {:?}",
+            output.stdout
+        );
+        assert_only_version_logged(&log_file, arguments);
+    }
+    let _ = fs::remove_file(&log_file);
 }
 
 fn assert_stdout_matrix(
@@ -278,36 +318,20 @@ fn simulate_false_and_flag_override_matrix_runs_deterministically() {
         assert!(stderr.ends_with("? Type 'yes' to proceed: \nERROR: Aborting execution.\n"));
     }
 
-    for (arguments, expected_stdout) in [
-        (&["cfg", "inspect"][..], "  Simulate:     false\n"),
-        (&["cfg", "show"][..], "  1: general {\n"),
-        (&["cfg", "edit"][..], ""),
-        (&["rec", "list"][..], "Recipes:\n"),
-        (
-            &["rec", "inspect", "recipe"][..],
-            "Recipe 'recipe' is valid.\n",
-        ),
-        (&["rec", "show", "recipe"][..], "  6: pod example-stack {\n"),
-        (&["rec", "edit", "recipe"][..], ""),
-        (&["status"][..], "example-stack-app"),
-    ] {
-        let output = workspace.run_pods(arguments, b"");
-        assert!(
-            output.success,
-            "expected {arguments:?} to succeed: {}",
-            output.stderr
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "expected empty stderr for {arguments:?}, got {:?}",
-            output.stderr
-        );
-        assert!(
-            output.stdout.contains(expected_stdout),
-            "expected {expected_stdout:?} in stdout for {arguments:?}, got {:?}",
-            output.stdout
-        );
-    }
+    assert_stdout_matrix(
+        &workspace,
+        &[
+            (&["cfg", "inspect"], "  Simulate:     false\n"),
+            (&["cfg", "show"], "  1: general {\n"),
+            (&["cfg", "edit"], ""),
+            (&["rec", "list"], "Recipes:\n"),
+            (&["rec", "inspect", "recipe"], "Recipe 'recipe' is valid.\n"),
+            (&["rec", "show", "recipe"], "  6: pod example-stack {\n"),
+            (&["rec", "edit", "recipe"], ""),
+            (&["status"], "example-stack-app"),
+        ],
+        "",
+    );
 
     let flag_override_cases: &[(&[&str], &str)] = &[
         (
@@ -345,7 +369,7 @@ fn simulate_false_and_flag_override_matrix_runs_deterministically() {
         ),
     ];
 
-    assert_stdout_matrix(
+    assert_simulated_stdout_matrix(
         &workspace,
         flag_override_cases,
         "INFO: Simulate mode is active.\n",
@@ -371,16 +395,28 @@ fn simulate_false_and_flag_override_matrix_runs_deterministically() {
 fn simulate_true_matrix_verifies_init_and_all_modes() {
     let workspace = TestWorkspace::new("simulate_true");
 
-    let sim_init = workspace.run_pods(&["init", "--simulate"], b"");
+    let simulated_init = workspace.run_pods(&["init", "--simulate"], b"");
     assert!(
-        sim_init.success,
+        simulated_init.success,
         "init --simulate failed: {}",
-        sim_init.stderr
+        simulated_init.stderr
     );
-    assert!(sim_init.stdout.is_empty());
-    assert!(sim_init.stderr.contains("INFO: Simulate mode is active.\n"));
-    assert!(sim_init.stderr.contains("INFO: Created 'recipe.pod'.\n"));
-    assert!(sim_init.stderr.contains("INFO: Created 'pods.conf'.\n"));
+    assert!(simulated_init.stdout.is_empty());
+    assert!(
+        simulated_init
+            .stderr
+            .contains("INFO: Simulate mode is active.\n")
+    );
+    assert!(
+        simulated_init
+            .stderr
+            .contains("INFO: Created 'recipe.pod'.\n")
+    );
+    assert!(
+        simulated_init
+            .stderr
+            .contains("INFO: Created 'pods.conf'.\n")
+    );
     assert!(!workspace.dir().join("recipe.pod").exists());
     assert!(!workspace.dir().join("pods.conf").exists());
 
@@ -458,7 +494,7 @@ fn simulate_true_matrix_verifies_init_and_all_modes() {
         (&["rec", "edit", "recipe"], "vim ./recipe.pod\n"),
     ];
 
-    assert_stdout_matrix(
+    assert_simulated_stdout_matrix(
         &workspace,
         simulate_true_cases,
         "INFO: Simulate mode is active.\n",

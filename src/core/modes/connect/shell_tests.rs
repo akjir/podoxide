@@ -9,7 +9,8 @@ use crate::core::config::Config;
 use crate::core::context::Context;
 use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
 use crate::io::exec::podman::ContainerState;
-use crate::io::system::fs::{self, TestTempDir};
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{execute_with, handle};
 
 const INVALID_RECIPE_PSL: &str = "\
@@ -361,7 +362,7 @@ fn execute_with_simulates_single_multi_direct_and_unreferenced_pod_targets() {
     }
 
     context.parameters = vec![String::from("recipe_001_valid")];
-    assert!(handle(&context).is_ok());
+    assert!(handle(&context, &mut Vec::new(), &mut Vec::new()).is_ok());
 
     context.config.recipes.path = PathBuf::from("../invalid_dir");
     context.parameters = vec![String::from("my_custom_container")];
@@ -379,4 +380,22 @@ fn execute_with_simulates_single_multi_direct_and_unreferenced_pod_targets() {
             .unwrap()
             .contains("podman exec -it my_custom_container")
     );
+
+    context.config.simulate = false;
+    context.flags.set_simulate(true);
+    let mut flag_stdout = Vec::new();
+    let mut flag_stderr = Vec::new();
+    execute_with(
+        &context,
+        |_| panic!("simulate flag must bypass live container state check"),
+        &mut flag_stdout,
+        &mut flag_stderr,
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8(flag_stdout)
+            .unwrap()
+            .contains("podman exec -it my_custom_container")
+    );
+    assert!(flag_stderr.is_empty());
 }

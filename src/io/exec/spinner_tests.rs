@@ -3,17 +3,17 @@
 
 //! Unit tests for terminal spinner execution helpers in [`super`].
 
-use std::io;
+use std::ffi::OsStr;
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::core::log::{self, DebugGuard};
 use crate::error::PodError;
 use crate::io::exec::command::{self, ExecOutcome};
+use crate::io::log::{self, DebugGuard};
 use super::{
     MAX_SPINNER_STDERR_BYTES, SPINNER_CLEAR_EOL, SPINNER_FRAMES, SPINNER_MAX_PREFIX_BYTES,
-    SPINNER_MAX_SUMMARY_BYTES, SpinnerConfig, exec_spinner_configured, exec_spinner_with,
-    poll_child_status, run_spinner_child, wait_child_status,
+    SPINNER_MAX_SUMMARY_BYTES, SpinnerConfig, SpinnerOptions, exec_spinner_configured,
+    exec_spinner_with, run_spinner_child, should_animate_spinner,
 };
 
 #[test]
@@ -24,8 +24,11 @@ fn spinner_drains_oversized_stderr_without_sigpipe_and_bounds_capture() {
     exec_spinner_with(
         "dd",
         &["if=/dev/zero", "of=/dev/stderr", "bs=1024", "count=128"],
-        "  Pull 'big'... ",
-        false,
+        &SpinnerOptions {
+            is_tty: false,
+            prefix: "  Pull 'big'... ",
+            simulate: false,
+        },
         |outcome| {
             observed_outcome = Some(outcome);
             "Updated."
@@ -68,8 +71,11 @@ fn spinner_non_tty_emits_clean_line_without_escapes_and_handles_stderr_policies(
     exec_spinner_with(
         "podman",
         &["pull", "docker.io/library/nginx:stable-alpine"],
-        "  Pull 'proxy-nginx' (docker.io/library/nginx:stable-alpine): ",
-        true,
+        &SpinnerOptions {
+            is_tty: false,
+            prefix: "  Pull 'proxy-nginx' (docker.io/library/nginx:stable-alpine): ",
+            simulate: true,
+        },
         |_| panic!("resolve_summary must not run in simulate mode"),
         &mut sim_stdout,
         &mut sim_stderr,
@@ -229,50 +235,26 @@ fn spinner_tty_animates_clears_eol_omits_cursor_escapes_and_enforces_bounds() {
         log::MAX_LOG_MESSAGE_BYTES
     );
 
+    assert!(!should_animate_spinner(false, None));
+    assert!(!should_animate_spinner(true, Some(OsStr::new("dumb"))));
+    assert!(should_animate_spinner(
+        true,
+        Some(OsStr::new("xterm-256color"))
+    ));
+    assert!(should_animate_spinner(true, None));
+
     let missing_err = exec_spinner_with(
         "/nonexistent/podoxide_missing_bin",
         &Vec::<String>::new(),
-        "",
-        false,
+        &SpinnerOptions {
+            is_tty: false,
+            prefix: "",
+            simulate: false,
+        },
         |_| "Failed.",
         &mut Vec::new(),
         &mut Vec::new(),
     )
     .unwrap_err();
     assert!(matches!(missing_err, PodError::Io(_)));
-
-    let mut child = command::build_command("sleep", &["10"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let poll_error = poll_child_status(
-        &mut child,
-        Err(io::Error::other("poll failure")),
-        Duration::from_millis(1),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        poll_error,
-        PodError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Other
-    ));
-    assert!(child.try_wait().unwrap().is_some());
-
-    let mut wait_child = command::build_command("sleep", &["10"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let wait_error =
-        wait_child_status(&mut wait_child, Err(io::Error::other("wait failure"))).unwrap_err();
-    assert!(matches!(
-        wait_error,
-        PodError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Other
-    ));
-    assert!(
-        wait_child.try_wait().unwrap().is_some(),
-        "wait failure must kill and reap child before thread::scope joins stderr reader"
-    );
 }

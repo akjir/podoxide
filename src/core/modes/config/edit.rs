@@ -3,14 +3,13 @@
 
 //! Handler for `pods config edit`.
 
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::Write;
 
 use crate::core::config;
 use crate::core::context::Context;
-use crate::error::{ConfigError, ConfigErrorKind, PodError};
-use crate::io::exec::command::{self, ExecOutcome};
-use crate::utilities::path;
+use crate::core::modes::targets;
+use crate::error::PodError;
+use crate::io::exec::command::ExecOutcome;
 
 /// Opens the active `pods.conf` configuration file in the configured external editor and returns its [`ExecOutcome`].
 ///
@@ -21,45 +20,25 @@ use crate::utilities::path;
 /// 2. Verify that `context.config.editor` is non-empty and structurally valid; return an error
 ///    if no editor is configured or the value is invalid.
 /// 3. Execute `<editor> <config.path>` interactively via `src/io/exec/command.rs` (or print
-///    the command without executing it when `context.config.simulate` is `true`).
+///    the command without executing it when `context.is_simulated()` is `true`).
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] if `general.editor` is empty or invalid, `config.path` is invalid, or
 /// spawning the editor process fails.
-pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    edit_with(context, &mut stdout, &mut stderr)
-}
-
-/// Validates the configured editor and configuration file path, then executes or simulates `<editor> <config.path>`.
-///
-/// # Errors
-///
-/// Returns [`PodError`] if `context.config.editor` is missing or invalid, `context.config.path`
-/// is invalid, or spawning the editor command fails.
-fn edit_with<W: Write, E: Write>(
+pub fn handle<W: Write, E: Write>(
     context: &Context,
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<ExecOutcome, PodError> {
-    let editor = config::validate_editor(&context.config.editor)?;
-    let config_path = validate_config_path(&context.config.path)?;
-    command::exec_editor_with(editor, config_path, context.config.simulate, stdout, stderr)
-}
-
-/// Verifies that `path` is a safe UTF-8 configuration file path without `..` traversal or leading dashes.
-fn validate_config_path(path: &Path) -> Result<&Path, PodError> {
-    path.to_str()
-        .filter(|raw| !path::has_parent_dir(path) && config::extract_config_stem(raw).is_some())
-        .map(|_| path)
-        .ok_or_else(|| {
-            PodError::from(ConfigError::without_line(
-                ConfigErrorKind::InvalidPath,
-                path::sanitize_path_token(path),
-            ))
-        })
+    config::validate_load_path(&context.config.path)?;
+    targets::edit_file_with_editor(
+        &context.config.editor,
+        &context.config.path,
+        context.is_simulated(),
+        stdout,
+        stderr,
+    )
 }
 
 #[cfg(test)]
@@ -69,10 +48,10 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::core::context::Context;
-    use crate::core::log::DebugGuard;
     use crate::error::{ConfigErrorKind, PodError};
     use crate::io::exec::command::ExecOutcome;
-    use super::{edit_with, handle};
+    use crate::io::log::DebugGuard;
+    use super::handle;
 
     #[test]
     fn edit_with_executes_and_logs_debug_when_not_simulated() {
@@ -85,7 +64,7 @@ mod tests {
         let mut stderr = Vec::new();
         let failed_outcome = {
             let _debug_guard = DebugGuard::new(true);
-            edit_with(&context, &mut stdout, &mut stderr).unwrap()
+            handle(&context, &mut stdout, &mut stderr).unwrap()
         };
 
         assert_eq!(failed_outcome, ExecOutcome::Failed);
@@ -99,7 +78,7 @@ mod tests {
         let mut ok_stdout = Vec::new();
         let mut ok_stderr = Vec::new();
         assert_eq!(
-            edit_with(&context, &mut ok_stdout, &mut ok_stderr).unwrap(),
+            handle(&context, &mut ok_stdout, &mut ok_stderr).unwrap(),
             ExecOutcome::Succeeded
         );
         assert!(ok_stdout.is_empty());
@@ -113,7 +92,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
-        let missing_error = edit_with(&context, &mut stdout, &mut stderr).unwrap_err();
+        let missing_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
         match missing_error {
             PodError::Config(config_error) => {
                 assert_eq!(config_error.kind, ConfigErrorKind::MissingEditor);
@@ -123,7 +102,7 @@ mod tests {
 
         for invalid_editor in ["-vim", "../vim", "vim -u NONE", "vim\n"] {
             context.config.editor = String::from(invalid_editor);
-            let error = edit_with(&context, &mut stdout, &mut stderr).unwrap_err();
+            let error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
             match error {
                 PodError::Config(config_error) => {
                     assert_eq!(config_error.kind, ConfigErrorKind::InvalidPath);
@@ -135,9 +114,19 @@ mod tests {
         }
 
         context.config.editor = String::from("vim");
-        for invalid_path in ["", ".", "..", "-pods.conf", "../pods.conf", "./.conf"] {
+        for invalid_path in [
+            "",
+            ".",
+            "..",
+            "-pods.conf",
+            "../pods.conf",
+            "./.conf",
+            "/etc/passwd",
+            "./secret.txt",
+            "./.pod",
+        ] {
             context.config.path = PathBuf::from(invalid_path);
-            let error = edit_with(&context, &mut stdout, &mut stderr).unwrap_err();
+            let error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
             match error {
                 PodError::Config(config_error) => {
                     assert_eq!(config_error.kind, ConfigErrorKind::InvalidPath);
@@ -149,7 +138,7 @@ mod tests {
         }
 
         context.config.path = PathBuf::from(OsString::from_vec(vec![b'.', b'/', 0xFF, b'.', b'c']));
-        let non_utf8_error = edit_with(&context, &mut stdout, &mut stderr).unwrap_err();
+        let non_utf8_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
         match non_utf8_error {
             PodError::Config(config_error) => {
                 assert_eq!(config_error.kind, ConfigErrorKind::InvalidPath);
@@ -167,19 +156,24 @@ mod tests {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        edit_with(&context, &mut stdout, &mut stderr).unwrap();
+        handle(&context, &mut stdout, &mut stderr).unwrap();
         assert_eq!(String::from_utf8(stdout).unwrap(), "vim ./pods.conf\n");
         assert!(stderr.is_empty());
 
         context.config.path = PathBuf::from("./my configs/O'Hara.conf");
         let mut quoted_stdout = Vec::new();
-        edit_with(&context, &mut quoted_stdout, &mut stderr).unwrap();
+        handle(&context, &mut quoted_stdout, &mut stderr).unwrap();
         assert_eq!(
             String::from_utf8(quoted_stdout).unwrap(),
             "vim './my configs/O'\\''Hara.conf'\n"
         );
 
+        context.config.simulate = false;
+        context.flags.set_simulate(true);
         context.config.path = PathBuf::from("./pods.conf");
-        assert!(handle(&context).is_ok());
+        let mut flag_stdout = Vec::new();
+        handle(&context, &mut flag_stdout, &mut stderr).unwrap();
+        assert_eq!(String::from_utf8(flag_stdout).unwrap(), "vim ./pods.conf\n");
+        assert!(stderr.is_empty());
     }
 }

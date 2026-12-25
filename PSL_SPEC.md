@@ -30,8 +30,8 @@ Horizontal whitespace separates tokens within a single line and is otherwise ins
 - **Allowed horizontal whitespace characters:**
   - ASCII Space (`U+0020`, `' '`)
   - ASCII Horizontal Tab (`U+0009`, `'\t'`)
-- Other Unicode whitespace characters and Unicode control characters (`character.is_control()`) outside of quoted strings and comments MUST be rejected with `UnexpectedToken`.
-- Inside `#` comments, control characters other than ASCII horizontal tab (`'\t'`) and Unicode line/paragraph separators (`U+2028`, `U+2029`) MUST be rejected with `UnexpectedToken`.
+- Other Unicode whitespace characters, Unicode control characters (`character.is_control()`), and Unicode BiDi formatting controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`) outside of quoted strings and comments MUST be rejected with `UnexpectedToken`.
+- Inside `#` comments, control characters other than ASCII horizontal tab (`'\t'`), Unicode line/paragraph separators (`U+2028`, `U+2029`), and Unicode BiDi formatting controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`) MUST be rejected with `UnexpectedToken`.
 
 ### 2.3 Newlines (Line Terminators)
 PSL is a line-oriented language. Directives and block headers are terminated by a newline.
@@ -43,7 +43,7 @@ PSL is a line-oriented language. Directives and block headers are terminated by 
 
 ### 2.4 Comments
 - A comment starts with the hash character (`#`, `U+0023`) outside of a quoted string.
-- All valid non-control UTF-8 characters (plus ASCII horizontal tab `'\t'`) from `#` up to (but not including) the next newline (`LF`, `CRLF`) or End-Of-File (`EOF`) are ignored by the parser. Control characters (except `'\t'`) and Unicode line/paragraph separators (`U+2028`, `U+2029`) inside comments MUST be rejected with `UnexpectedToken`.
+- All valid non-control UTF-8 characters (plus ASCII horizontal tab `'\t'`) from `#` up to (but not including) the next newline (`LF`, `CRLF`) or End-Of-File (`EOF`) are ignored by the parser. Control characters (except `'\t'`), Unicode line/paragraph separators (`U+2028`, `U+2029`), and Unicode BiDi formatting controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`) inside comments MUST be rejected with `UnexpectedToken`.
 - A `#` character inside a bare word (e.g., `foo#bar`) is NOT part of the bare word; it immediately terminates the token and starts an inline comment (`foo` followed by comment `#bar`).
 - Multi-line block comments are not supported.
 
@@ -65,7 +65,7 @@ An **Identifier** is the first token of a block header or directive.
 An **Argument** represents a parameter passed to a block header or a directive. An argument can be written in one of three forms:
 
 #### A. Bare Word (Unquoted String)
-- A contiguous sequence of one or more valid UTF-8 characters excluding horizontal whitespace (`' '`, `'\t'`), other Unicode whitespace, newlines (`\r`, `\n`), control characters (`character.is_control()`, such as `NUL` or `BEL`), and reserved punctuation (`{`, `}`, `#`, `"`, `'`). Any control character or non-ASCII whitespace encountered in a bare word MUST be rejected with `UnexpectedToken`.
+- A contiguous sequence of one or more valid UTF-8 characters excluding horizontal whitespace (`' '`, `'\t'`), other Unicode whitespace, newlines (`\r`, `\n`), control characters (`character.is_control()`, such as `NUL` or `BEL`), Unicode BiDi formatting controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`), and reserved punctuation (`{`, `}`, `#`, `"`, `'`). Any control character, BiDi formatting control, or non-ASCII whitespace encountered in a bare word MUST be rejected with `UnexpectedToken`.
 - Bare words allow domain-specific symbols without quoting, including `/`, `.`, `:`, `-`, `_`, `*`, `@`, and `=` (e.g., `example/db-server:latest`, `/var/lib/db/data`, `*db`, `@database`, `--userns=keep-id`).
 - A bare word is borrowed directly from the input buffer as a zero-copy `&str` slice.
 - **Assigned Quoted Value (`<prefix>="…"` / `<prefix>='…'`):** When a bare word contains at least one character before `=` and is immediately followed after `=` by a double-quoted (`"..."`) or single-quoted (`'...'`) string (e.g., `--health-cmd='cache-cli ping | grep -q PONG || exit 1'` or `--health-cmd="cache-cli ping | grep -q PONG || exit 1"`), the parser unquotes the value using Section 2.7.B or 2.7.C, validates the post-quote delimiter, and returns the concatenated `<prefix>=<value>` token as `Cow::Owned(String)`.
@@ -160,7 +160,7 @@ argument        = quoted-string
 assigned-quote  = bare-word "=" ( quoted-string | single-string ) ;
 
 bare-word       = bare-char { bare-char } ;
-bare-char       = ? any UTF-8 char except whitespace, control chars, '{', '}', '#', '"', '\'' ? ;
+bare-char       = ? any UTF-8 char except whitespace, control chars, BiDi controls, '{', '}', '#', '"', '\'' ? ;
 
 quoted-string   = '"' { quoted-char | escape-seq } '"' ;
 quoted-char     = ? any UTF-8 char except '"', '\\', '\r', '\n' ? ;
@@ -171,7 +171,7 @@ single-char     = ? any UTF-8 char except '\'', '\r', '\n' ? ;
 
 (* Whitespace & Comments *)
 empty-line      = ws* [ comment ] ( newline | eof ) ;
-comment         = "#" { ? any UTF-8 char except control chars (other than '\t'), U+2028, U+2029 ? } ;
+comment         = "#" { ? any UTF-8 char except control chars (other than '\t'), BiDi controls, U+2028, U+2029 ? } ;
 ws              = " " | "\t" ;
 newline         = "\n" | "\r\n" ;
 ```
@@ -196,7 +196,7 @@ The PSL parser MUST return a strongly typed error enum (including the 1-based li
 - **Missing Argument or Brace (`MissingDirectiveArgument`):** A single identifier appears on a line without arguments and without an opening `{` (e.g., `general` at root level or `editor` inside a block).
 - **Quoted Identifier (`InvalidIdentifier`):** A block or directive name is quoted (e.g., `"general" {` or `"editor" vim`) or starts with an invalid character (e.g., `123block {` or `-flag val`).
 - **Missing Whitespace Before Brace (`InvalidBlockHeader`):** The opening `{` is attached directly to the identifier or argument (bare word, single-quoted, or double-quoted) without whitespace (e.g., `general{`, `pod app{`, `pod "app"{`, or `pod 'app'{`).
-- **Trailing Tokens or Invalid Characters (`UnexpectedToken`):** Non-comment tokens appear on the same line after `{` (except `}`) or after `}`, a standalone `\r`, non-ASCII whitespace, or control character (`character.is_control()`) appears outside quoted strings and comments, or a control character (other than `'\t'`) or Unicode line/paragraph separator (`U+2028`, `U+2029`) appears inside a comment.
+- **Trailing Tokens or Invalid Characters (`UnexpectedToken`):** Non-comment tokens appear on the same line after `{` (except `}`) or after `}`, a standalone `\r`, non-ASCII whitespace, control character (`character.is_control()`), or Unicode BiDi formatting control appears outside quoted strings and comments, or a control character (other than `'\t'`), Unicode line/paragraph separator (`U+2028`, `U+2029`), or Unicode BiDi formatting control appears inside a comment.
 - **Unclosed Block (`UnclosedBlock`):** `EOF` is reached while nesting depth $> 0$ (reports the innermost unclosed block's opening line and `{` column).
 - **Unmatched Closing Brace (`UnexpectedClosingBrace`):** `}` is encountered at nesting depth `0`.
 - **Unterminated Quote (`UnterminatedString`):** A `"` or `'` string reaches `\r`, `\n`, or `EOF` before its matching closing quote.

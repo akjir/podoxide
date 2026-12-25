@@ -12,8 +12,8 @@ mod error_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::error::PslError;
 pub use self::ast::{PslBlock, PslDirective, PslDocument, PslStatement};
+pub use self::parser::parse_psl;
 
 /// Maximum arguments allowed on a single block header or directive.
 pub const MAX_ARGS_PER_STMT: usize = 64;
@@ -25,13 +25,3 @@ pub const MAX_FILE_BYTES: usize = 1_048_576;
 pub const MAX_NESTING_DEPTH: usize = 8;
 /// Maximum directives and sub-blocks allowed inside a single block.
 pub const MAX_STMTS_PER_BLOCK: usize = 512;
-
-/// Parses a PSL configuration or recipe string into an untyped [`PslDocument`].
-///
-/// # Errors
-///
-/// Returns [`PslError`] if the input exceeds any resource limit defined in
-/// `PSL_SPEC.md` or violates PSL lexical or grammatical rules.
-pub fn parse_psl<'a>(input: &'a str) -> Result<PslDocument<'a>, PslError> {
-    parser::parse_psl(input)
-}

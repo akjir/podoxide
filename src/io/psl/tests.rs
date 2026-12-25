@@ -261,10 +261,10 @@ fn parse_canonical_pods_conf() {
 
 #[test]
 fn parse_empty_comments_crlf_and_inline_blocks() {
-    assert_eq!(parse_psl(""), Ok(PslDocument::new()));
+    assert_eq!(parse_psl(""), Ok(PslDocument::default()));
     assert_eq!(
         parse_psl("   \t  \n# comment only\r\n  # another comment"),
-        Ok(PslDocument::new())
+        Ok(PslDocument::default())
     );
 
     let input = "block_1 {}\r\nblock-2 arg1 { #inline-comment\r\n\tkey val#comment\r\n}\r\nempty_spaced {   } # trailing";
@@ -290,6 +290,15 @@ fn parse_empty_comments_crlf_and_inline_blocks() {
     assert_eq!(document.blocks[2].name, "empty_spaced");
     assert_eq!(document.blocks[2].arguments.capacity(), 0);
     assert_eq!(document.blocks[2].line, 5);
+
+    let crlf_tokens = "# comment\twith\ttab\r\ngeneral {\r\n    bare val\r\n    dq \"v\"\r\n    sq 'v'\r\n    asg --f=\"v\"\r\n}\r\n";
+    let crlf_document = parse_psl(crlf_tokens).unwrap_or_else(|error| panic!("{error}"));
+    let crlf_directives = child_directives(&crlf_document.blocks[0]);
+    assert_eq!(crlf_directives.len(), 4);
+    assert_eq!(crlf_directives[0].arguments, vec![Cow::Borrowed("val")]);
+    assert_eq!(crlf_directives[1].arguments, vec![Cow::Borrowed("v")]);
+    assert_eq!(crlf_directives[2].arguments, vec![Cow::Borrowed("v")]);
+    assert_eq!(crlf_directives[3].arguments, vec![Cow::Borrowed("--f=v")]);
 }
 
 #[test]

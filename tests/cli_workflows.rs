@@ -302,6 +302,109 @@ fn live_podman_nonzero_exit_propagates_failure_without_duplicate_error_line() {
 }
 
 #[test]
+fn live_reload_skips_absent_pod_and_aborts_on_teardown_failure() {
+    let workspace = TestWorkspace::new("live_reload_policy");
+    fs::write(workspace.dir().join("pods.conf"), LIVE_CONFIG).unwrap();
+    fs::write(workspace.dir().join("alpha.pod"), ALPHA_RECIPE).unwrap();
+
+    let log_file = workspace.dir().join("reload_podman.log");
+    let log_path = log_file.to_string_lossy().into_owned();
+
+    // Absent pod skips `pod stop` / `pod rm` and still executes `up`.
+    let absent_reload = workspace.run_pods_with_env(
+        &["reload", "alpha"],
+        b"",
+        &[
+            ("MOCK_PODMAN_LOG", &log_path),
+            ("MOCK_PODMAN_POD_EXISTS_EXIT", "1"),
+        ],
+    );
+    assert!(
+        absent_reload.success,
+        "absent pod reload failed: stdout={:?}, stderr={:?}",
+        absent_reload.stdout, absent_reload.stderr
+    );
+    let absent_log = fs::read_to_string(&log_file).unwrap();
+    assert!(absent_log.contains("pod exists alpha"));
+    assert!(!absent_log.contains("pod stop alpha"));
+    assert!(!absent_log.contains("pod rm alpha"));
+    assert!(absent_log.contains("pod create --name alpha"));
+    assert!(absent_log.contains("start alpha-app"));
+
+    // Existing pod whose teardown fails must abort before `pod create` / `start`.
+    fs::write(&log_file, "").unwrap();
+    let failed_teardown = workspace.run_pods_with_env(
+        &["reload", "alpha"],
+        b"",
+        &[
+            ("MOCK_PODMAN_LOG", &log_path),
+            ("MOCK_PODMAN_POD_EXISTS_EXIT", "0"),
+            ("MOCK_PODMAN_FAIL_CMD", "pod stop"),
+            ("MOCK_PODMAN_FAIL_CODE", "125"),
+        ],
+    );
+    assert!(!failed_teardown.success);
+    let failed_log = fs::read_to_string(&log_file).unwrap();
+    assert!(failed_log.contains("pod stop alpha"));
+    assert!(
+        !failed_log.contains("pod create"),
+        "failed teardown must abort before recreating pod:\n{failed_log}"
+    );
+    assert!(
+        !failed_log.contains("start alpha-app"),
+        "failed teardown must abort before starting containers:\n{failed_log}"
+    );
+
+    // Absent container target skips `stop`/`rm` and still creates and starts container.
+    fs::write(&log_file, "").unwrap();
+    let absent_container = workspace.run_pods_with_env(
+        &["reload", "alpha/app"],
+        b"",
+        &[
+            ("MOCK_PODMAN_LOG", &log_path),
+            ("MOCK_PODMAN_CONTAINER_EXISTS_EXIT", "1"),
+            ("MOCK_PODMAN_POD_EXISTS_EXIT", "0"),
+        ],
+    );
+    assert!(
+        absent_container.success,
+        "absent container reload failed: stdout={:?}, stderr={:?}",
+        absent_container.stdout, absent_container.stderr
+    );
+    let absent_container_log = fs::read_to_string(&log_file).unwrap();
+    assert!(absent_container_log.contains("container exists alpha-app"));
+    assert!(!absent_container_log.contains("stop alpha-app"));
+    assert!(!absent_container_log.contains("rm alpha-app"));
+    assert!(absent_container_log.contains("create --name alpha-app"));
+    assert!(absent_container_log.contains("start alpha-app"));
+
+    // Existing container target whose teardown fails must abort before `create`/`start`.
+    fs::write(&log_file, "").unwrap();
+    let failed_container_teardown = workspace.run_pods_with_env(
+        &["reload", "alpha/app"],
+        b"",
+        &[
+            ("MOCK_PODMAN_LOG", &log_path),
+            ("MOCK_PODMAN_CONTAINER_EXISTS_EXIT", "0"),
+            ("MOCK_PODMAN_POD_EXISTS_EXIT", "0"),
+            ("MOCK_PODMAN_FAIL_CMD", "stop"),
+            ("MOCK_PODMAN_FAIL_CODE", "125"),
+        ],
+    );
+    assert!(!failed_container_teardown.success);
+    let failed_container_log = fs::read_to_string(&log_file).unwrap();
+    assert!(failed_container_log.contains("stop alpha-app"));
+    assert!(
+        !failed_container_log.contains("create --name alpha-app"),
+        "failed container teardown must abort before recreating container:\n{failed_container_log}"
+    );
+    assert!(
+        !failed_container_log.contains("start alpha-app"),
+        "failed container teardown must abort before starting container:\n{failed_container_log}"
+    );
+}
+
+#[test]
 fn live_update_deduplicates_shared_image_pull_and_reloads_both_pods() {
     let workspace = TestWorkspace::new("shared_update");
     fs::write(workspace.dir().join("pods.conf"), LIVE_CONFIG).unwrap();
@@ -319,6 +422,7 @@ fn live_update_deduplicates_shared_image_pull_and_reloads_both_pods() {
         b"",
         &[
             ("MOCK_PODMAN_LOG", &log_path),
+            ("MOCK_PODMAN_POD_EXISTS_EXIT", "0"),
             ("MOCK_PODMAN_STATE_DIR", &state_path),
             (
                 "MOCK_PODMAN_UPDATE_IMAGE",

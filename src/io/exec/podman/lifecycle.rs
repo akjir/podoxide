@@ -3,15 +3,17 @@
 
 //! Podman CLI lifecycle operations for creating, starting, stopping, removing, and pruning resources.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use crate::error::PodError;
 use crate::io::exec::command::{ExecMode, ExecOptions, ExecOutcome, InterruptPolicy};
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
+use crate::utilities::option::{self, OptionTarget};
 use crate::utilities::{path, string};
 
-/// Base argument count (`create`, `--name`, `<name>`, `--pod`, `<pod>`, `--restart`, `<policy>`) for `podman create`.
-const BASE_CONTAINER_CREATE_ARG_COUNT: usize = 7;
+/// Base argument count (`create`, `--name`, `<name>`, `--pod`, `<pod>`, `--restart`, `<policy>`, `<image>`) for `podman create`.
+const BASE_CONTAINER_CREATE_ARG_COUNT: usize = 8;
 /// Base argument count (`pod`, `create`, `--name`, `<pod>`) for `podman pod create`.
 const BASE_POD_CREATE_ARG_COUNT: usize = 4;
 /// Arguments for pruning all unused images (`podman image prune -f -a`).
@@ -238,25 +240,21 @@ pub fn stop_pod<W: Write, E: Write>(
     )
 }
 
-/// Appends `--publish <entry>` pairs from `publish_entries` into `arguments`.
-fn append_publish_arguments(arguments: &mut Vec<String>, publish_entries: &[String]) {
-    for entry in publish_entries {
-        arguments.push(String::from("--publish"));
-        arguments.push(entry.clone());
+/// Appends repeated `flag <value>` pairs from `values` into `arguments` without allocating.
+fn append_repeated_flag<'a>(
+    arguments: &mut Vec<Cow<'a, str>>,
+    flag: &'static str,
+    values: &'a [String],
+) {
+    for value in values {
+        arguments.push(Cow::Borrowed(flag));
+        arguments.push(Cow::Borrowed(value.as_str()));
     }
 }
 
-/// Appends `--volume <mount>` pairs from `volumes` into `arguments`.
-fn append_volume_arguments(arguments: &mut Vec<String>, volumes: &[String]) {
-    for mount in volumes {
-        arguments.push(String::from("--volume"));
-        arguments.push(mount.clone());
-    }
-}
-
-/// Builds the `podman create` argument vector from `request`.
+/// Builds the `podman create` argument vector from `request` borrowing static flags and request slices.
 #[must_use]
-fn build_container_create_args(request: &CreateContainer<'_>) -> Vec<String> {
+fn build_container_create_args<'a>(request: &CreateContainer<'a>) -> Vec<Cow<'a, str>> {
     let capacity = collection::bounded_capacity(
         BASE_CONTAINER_CREATE_ARG_COUNT
             .saturating_add(request.volumes.len().saturating_mul(2))
@@ -265,25 +263,27 @@ fn build_container_create_args(request: &CreateContainer<'_>) -> Vec<String> {
         MAX_COLLECTION_PREALLOC,
     );
     let mut arguments = Vec::with_capacity(capacity);
-    arguments.push(String::from("create"));
-    arguments.push(String::from("--name"));
-    arguments.push(String::from(request.container_name));
-    arguments.push(String::from("--pod"));
-    arguments.push(String::from(request.pod_name));
+    arguments.push(Cow::Borrowed("create"));
+    arguments.push(Cow::Borrowed("--name"));
+    arguments.push(Cow::Borrowed(request.container_name));
+    arguments.push(Cow::Borrowed("--pod"));
+    arguments.push(Cow::Borrowed(request.pod_name));
     if !request.restart.is_empty() {
-        arguments.push(String::from("--restart"));
-        arguments.push(String::from(request.restart));
+        arguments.push(Cow::Borrowed("--restart"));
+        arguments.push(Cow::Borrowed(request.restart));
     }
-    append_volume_arguments(&mut arguments, request.volumes);
-    collection::append_option_tokens(&mut arguments, request.options);
-    arguments.push(String::from(request.image));
-    arguments.extend(request.commands.iter().cloned());
+    append_repeated_flag(&mut arguments, "--volume", request.volumes);
+    option::append_option_tokens(&mut arguments, request.options);
+    arguments.push(Cow::Borrowed(request.image));
+    for command in request.commands {
+        arguments.push(Cow::Borrowed(command.as_str()));
+    }
     arguments
 }
 
-/// Builds the `podman pod create` argument vector from `request`.
+/// Builds the `podman pod create` argument vector from `request` borrowing static flags and request slices.
 #[must_use]
-fn build_pod_create_args(request: &CreatePod<'_>) -> Vec<String> {
+fn build_pod_create_args<'a>(request: &CreatePod<'a>) -> Vec<Cow<'a, str>> {
     let capacity = collection::bounded_capacity(
         BASE_POD_CREATE_ARG_COUNT
             .saturating_add(request.publish.len().saturating_mul(2))
@@ -291,12 +291,12 @@ fn build_pod_create_args(request: &CreatePod<'_>) -> Vec<String> {
         MAX_COLLECTION_PREALLOC,
     );
     let mut arguments = Vec::with_capacity(capacity);
-    arguments.push(String::from("pod"));
-    arguments.push(String::from("create"));
-    arguments.push(String::from("--name"));
-    arguments.push(String::from(request.pod_name));
-    append_publish_arguments(&mut arguments, request.publish);
-    collection::append_option_tokens(&mut arguments, request.options);
+    arguments.push(Cow::Borrowed("pod"));
+    arguments.push(Cow::Borrowed("create"));
+    arguments.push(Cow::Borrowed("--name"));
+    arguments.push(Cow::Borrowed(request.pod_name));
+    append_repeated_flag(&mut arguments, "--publish", request.publish);
+    option::append_option_tokens(&mut arguments, request.options);
     arguments
 }
 
@@ -370,10 +370,7 @@ fn validate_create_container(request: &CreateContainer<'_>) -> Result<(), PodErr
         "invalid volume mount",
     )?;
     super::ensure_valid(
-        request
-            .options
-            .iter()
-            .all(|option| collection::is_valid_option_value(option)),
+        option::find_invalid_option_index(request.options, OptionTarget::Container).is_none(),
         "invalid container option",
     )?;
     super::ensure_valid(
@@ -399,10 +396,7 @@ fn validate_create_pod(request: &CreatePod<'_>) -> Result<(), PodError> {
         "invalid publish entry",
     )?;
     super::ensure_valid(
-        request
-            .options
-            .iter()
-            .all(|option| collection::is_valid_option_value(option)),
+        option::find_invalid_option_index(request.options, OptionTarget::Pod).is_none(),
         "invalid pod option",
     )
 }

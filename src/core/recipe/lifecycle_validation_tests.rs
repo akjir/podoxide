@@ -1,32 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Unit tests for pod upfront validation, error sanitization, and broken-pipe tolerance in [`super`].
+//! Unit tests for upfront lifecycle validation, error sanitization, and broken-pipe tolerance in [`super::lifecycle`] and [`super::update`].
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::core::container::VolumeMount;
-use crate::core::log::MAX_LOG_MESSAGE_BYTES;
-use crate::core::recipe::Recipe;
+use crate::core::update::{PodUpdateResult, PullCache};
 use crate::error::{PodError, RecipeErrorKind};
+use crate::io::exec::podman;
+use crate::io::log::MAX_LOG_MESSAGE_BYTES;
+use crate::io::system::test_support::BrokenPipeWriter;
+use super::Recipe;
+use super::lifecycle::{create, down, reload, remove, restart, start, stop, up};
 use super::lifecycle_tests::sample_multi_container_recipe;
-use super::{
-    Pod, create_with, down_with, pull_with, reload_with, remove_with, restart_with, start_with,
-    stop_with, up_with, update_with,
-};
-
-struct BrokenPipeWriter;
-
-impl Write for BrokenPipeWriter {
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-
-    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-}
+use super::update::pull_with_cache;
+use super::update_tests::run_update_no_inspect;
 
 fn assert_create_lifecycles_reject(
     recipe: &Recipe,
@@ -36,22 +26,22 @@ fn assert_create_lifecycles_reject(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     assert!(matches!(
-        create_with(recipe, true, &mut stdout, &mut stderr),
+        create(recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == expected_kind && error.line == Some(expected_line)
     ));
     assert!(matches!(
-        up_with(recipe, true, &mut stdout, &mut stderr),
+        up(recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == expected_kind && error.line == Some(expected_line)
     ));
     assert!(matches!(
-        reload_with(recipe, true, &mut stdout, &mut stderr),
+        reload(recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == expected_kind && error.line == Some(expected_line)
     ));
     assert!(matches!(
-        update_with(recipe, true, &mut stdout, &mut stderr),
+        update_simulated(recipe, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == expected_kind && error.line == Some(expected_line)
     ));
@@ -67,52 +57,41 @@ fn assert_invalid_pod_id_rejected(recipe: &Recipe, invalid_id: &str) {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     assert!(matches!(
-        bad_recipe.pod.create_with(true, &mut stdout, &mut stderr),
+        bad_recipe.pod.validate_create(),
+        Err(error) if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
+    ));
+    assert!(matches!(
+        start(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        bad_recipe.pod.remove_with(true, &mut stdout, &mut stderr),
+        pull_simulated(&bad_recipe, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        start_with(&bad_recipe, true, &mut stdout, &mut stderr),
+        remove(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        bad_recipe.pod.stop_with(true, &mut stdout, &mut stderr),
+        stop(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        pull_with(&bad_recipe, true, &mut stdout, &mut stderr),
+        down(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        remove_with(&bad_recipe, true, &mut stdout, &mut stderr),
+        restart(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
     assert!(matches!(
-        stop_with(&bad_recipe, true, &mut stdout, &mut stderr),
-        Err(PodError::Recipe(error))
-            if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
-    ));
-    assert!(matches!(
-        down_with(&bad_recipe, true, &mut stdout, &mut stderr),
-        Err(PodError::Recipe(error))
-            if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
-    ));
-    assert!(matches!(
-        restart_with(&bad_recipe, true, &mut stdout, &mut stderr),
-        Err(PodError::Recipe(error))
-            if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
-    ));
-    assert!(matches!(
-        reload_with(&bad_recipe, true, &mut stdout, &mut stderr),
+        reload(&bad_recipe, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidPodId && error.line == Some(7)
     ));
@@ -120,11 +99,34 @@ fn assert_invalid_pod_id_rejected(recipe: &Recipe, invalid_id: &str) {
     assert!(stderr.is_empty());
 }
 
+fn pull_simulated<W: Write, E: Write>(
+    recipe: &Recipe,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<PodUpdateResult, PodError> {
+    let mut cache = PullCache::new();
+    let mut pull_image = podman::pull_image_with_id;
+    pull_with_cache(recipe, true, &mut cache, &mut pull_image, stdout, stderr)
+}
+
+fn update_simulated<W: Write, E: Write>(
+    recipe: &Recipe,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<PodUpdateResult, PodError> {
+    let mut pull_image = podman::pull_image_with_id;
+    run_update_no_inspect(recipe, &mut pull_image, stdout, stderr)
+}
+
 #[test]
-fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
+fn recipe_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
     let base_recipe = sample_multi_container_recipe();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+
+    for invalid_id in ["", "--all", "-f", "bad\nname", "bad\u{202E}name"] {
+        assert_invalid_pod_id_rejected(&base_recipe, invalid_id);
+    }
 
     let mut bad_publish = base_recipe.clone();
     bad_publish.pod.line = 11;
@@ -141,7 +143,7 @@ fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
     bad_image.containers[1].image = String::from("--help");
     assert_create_lifecycles_reject(&bad_image, RecipeErrorKind::InvalidImage, 24);
     assert!(matches!(
-        pull_with(&bad_image, true, &mut stdout, &mut stderr),
+        pull_simulated(&bad_image, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidImage && error.line == Some(24)
     ));
@@ -153,32 +155,32 @@ fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
     bad_name.containers[1].name = String::from("--all");
     assert_create_lifecycles_reject(&bad_name, RecipeErrorKind::InvalidContainerName, 25);
     assert!(matches!(
-        pull_with(&bad_name, true, &mut stdout, &mut stderr),
+        pull_simulated(&bad_name, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
     assert!(matches!(
-        start_with(&bad_name, true, &mut stdout, &mut stderr),
+        start(&bad_name, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
     assert!(matches!(
-        stop_with(&bad_name, true, &mut stdout, &mut stderr),
+        stop(&bad_name, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
     assert!(matches!(
-        remove_with(&bad_name, true, &mut stdout, &mut stderr),
+        remove(&bad_name, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
     assert!(matches!(
-        down_with(&bad_name, true, &mut stdout, &mut stderr),
+        down(&bad_name, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
     assert!(matches!(
-        restart_with(&bad_name, true, &mut stdout, &mut stderr),
+        restart(&bad_name, true, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(25)
     ));
@@ -190,7 +192,7 @@ fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
     empty_name.containers[1].name.clear();
     assert_create_lifecycles_reject(&empty_name, RecipeErrorKind::InvalidContainerName, 26);
     assert!(matches!(
-        pull_with(&empty_name, true, &mut stdout, &mut stderr),
+        pull_simulated(&empty_name, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidContainerName && error.line == Some(26)
     ));
@@ -202,7 +204,7 @@ fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
     bad_registry.pod.registry = String::from("--tls-verify=false");
     assert_create_lifecycles_reject(&bad_registry, RecipeErrorKind::InvalidRegistry, 12);
     assert!(matches!(
-        pull_with(&bad_registry, true, &mut stdout, &mut stderr),
+        pull_simulated(&bad_registry, &mut stdout, &mut stderr),
         Err(PodError::Recipe(error))
             if error.kind == RecipeErrorKind::InvalidRegistry && error.line == Some(12)
     ));
@@ -221,32 +223,27 @@ fn pod_lifecycles_reject_invalid_fields_up_front_without_partial_execution() {
 }
 
 #[test]
-fn pod_pull_with_sanitizes_name_and_tolerates_broken_pipe() {
+fn recipe_pull_sanitizes_name_and_tolerates_broken_pipe() {
     let recipe = sample_multi_container_recipe();
     let mut broken_stdout = BrokenPipeWriter;
     let mut stderr = Vec::new();
 
+    assert!(create(&recipe, true, &mut broken_stdout, &mut stderr).is_ok());
+    assert!(start(&recipe, true, &mut broken_stdout, &mut stderr).is_ok());
     assert!(
         recipe
             .pod
-            .create_with(true, &mut broken_stdout, &mut stderr)
-            .is_ok()
-    );
-    assert!(start_with(&recipe, true, &mut broken_stdout, &mut stderr).is_ok());
-    assert!(
-        recipe
-            .pod
-            .stop_with(true, &mut broken_stdout, &mut stderr)
+            .stop_validated(true, &mut broken_stdout, &mut stderr)
             .is_ok()
     );
     assert!(
         recipe
             .pod
-            .remove_with(true, &mut broken_stdout, &mut stderr)
+            .remove_validated(true, &mut broken_stdout, &mut stderr)
             .is_ok()
     );
-    assert!(pull_with(&recipe, true, &mut broken_stdout, &mut stderr).is_ok());
-    assert!(update_with(&recipe, true, &mut broken_stdout, &mut stderr).is_ok());
+    assert!(pull_simulated(&recipe, &mut broken_stdout, &mut stderr).is_ok());
+    assert!(update_simulated(&recipe, &mut broken_stdout, &mut stderr).is_ok());
 
     let mut injected = recipe;
     injected.pod.name = format!(
@@ -254,7 +251,7 @@ fn pod_pull_with_sanitizes_name_and_tolerates_broken_pipe() {
         "ä".repeat(MAX_LOG_MESSAGE_BYTES)
     );
     let mut stdout = Vec::new();
-    pull_with(&injected, true, &mut stdout, &mut stderr).unwrap();
+    pull_simulated(&injected, &mut stdout, &mut stderr).unwrap();
     let output = String::from_utf8(stdout).unwrap();
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines.len(), 7);
@@ -266,64 +263,4 @@ fn pod_pull_with_sanitizes_name_and_tolerates_broken_pipe() {
     assert!(!first_line.contains('\0'));
     assert!(!first_line.contains('\u{009b}'));
     assert!(!first_line.contains('\u{202E}'));
-}
-
-#[test]
-fn pod_validation_rejects_malformed_id_publish_options_and_zero_line() {
-    let recipe = sample_multi_container_recipe();
-    let base_pod = recipe.pod.clone();
-
-    for invalid_id in ["", "--all", "-f", "bad\nname", "bad\u{202E}name"] {
-        assert_invalid_pod_id_rejected(&recipe, invalid_id);
-    }
-
-    for invalid_publish in [
-        "",
-        "--privileged",
-        "-p",
-        "80:80\nspoof",
-        "80:80\u{202E}",
-        "8080:80/BOGUS",
-        "foo:bar",
-    ] {
-        let mut bad_pod = base_pod.clone();
-        bad_pod.line = 11;
-        bad_pod.publish = vec![String::from(invalid_publish)];
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert!(matches!(
-            bad_pod.create_with(true, &mut stdout, &mut stderr),
-            Err(PodError::Recipe(error))
-                if error.kind == RecipeErrorKind::InvalidPublish && error.line == Some(11)
-        ));
-        assert!(stdout.is_empty());
-    }
-
-    for invalid_option in [
-        "",
-        "   ",
-        "--flag\nspoof",
-        "--flag\u{202E}spoof",
-        "--flag\0spoof",
-    ] {
-        let mut bad_pod = base_pod.clone();
-        bad_pod.line = 13;
-        bad_pod.options = vec![String::from(invalid_option)];
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert!(matches!(
-            bad_pod.create_with(true, &mut stdout, &mut stderr),
-            Err(PodError::Recipe(error))
-                if error.kind == RecipeErrorKind::InvalidOption && error.line == Some(13)
-        ));
-        assert!(stdout.is_empty());
-    }
-
-    let mut zero_line_pod = Pod::new();
-    zero_line_pod.id = String::from("-bad");
-    zero_line_pod.line = 0;
-    let err = zero_line_pod.validate_create().unwrap_err();
-    assert_eq!(err.line, None);
-    assert!(!err.to_string().contains("line 0:"));
-    assert!(!err.to_string().contains("line 1:"));
 }

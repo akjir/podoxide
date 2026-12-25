@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Unit tests for pod image pull deduplication and stale-container detection in [`super`].
+//! Unit tests for recipe image pull deduplication and stale-container detection in [`super::update`].
 
+use std::io::Write;
 use std::str::FromStr;
 
-use crate::core::log;
-use crate::core::recipe::Recipe;
 use crate::core::update::{PodUpdateResult, PullCache, UpdateAction, UpdateRunners};
 use crate::error::PodError;
 use crate::io::exec::podman::{PullOutcome, PullResult};
-use super::update_with_cache;
+use crate::io::log;
+use super::Recipe;
+use super::update::update_with_cache;
 
-pub(super) fn run_update_no_inspect<P>(
+pub(super) fn run_update_no_inspect<W, E, P>(
     recipe: &Recipe,
     pull_image: &mut P,
-    stdout: &mut Vec<u8>,
-    stderr: &mut Vec<u8>,
+    stdout: &mut W,
+    stderr: &mut E,
 ) -> Result<PodUpdateResult, PodError>
 where
-    P: FnMut(&str, &str, bool, &mut Vec<u8>, &mut Vec<u8>) -> Result<PullResult, PodError>,
+    W: Write,
+    E: Write,
+    P: FnMut(&str, &str, bool, &mut W, &mut E) -> Result<PullResult, PodError>,
 {
     let mut cache = PullCache::new();
     let mut no_container = |_: &str| None;
@@ -34,7 +37,7 @@ where
 }
 
 #[test]
-fn pod_update_deduplicates_shared_image_pulls_and_detects_stale_containers() {
+fn recipe_update_deduplicates_shared_image_pulls_and_detects_stale_containers() {
     let shared_psl = "\
 pod shared {
     name \"Shared Stack\"
@@ -56,28 +59,29 @@ container *b {
     }
 
     let mut pull_calls = 0_usize;
-    let mut counting_pull = |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
-        pull_calls += 1;
-        log::write_print(out, &format!("{prefix}Updated."));
-        Ok(PullResult::from_outcome(PullOutcome::Updated))
-    };
-    let mut update_out = Vec::new();
+    let mut counting_pull =
+        |_: &str, prefix: &str, _: bool, output: &mut Vec<u8>, _: &mut Vec<u8>| {
+            pull_calls += 1;
+            log::write_print(output, &format!("{prefix}Updated."));
+            Ok(PullResult::from_outcome(PullOutcome::Updated))
+        };
+    let mut update_output = Vec::new();
     let mut stderr = Vec::new();
-    let dedup_result = run_update_no_inspect(
+    let deduplicated_result = run_update_no_inspect(
         &shared_recipe,
         &mut counting_pull,
-        &mut update_out,
+        &mut update_output,
         &mut stderr,
     )
     .unwrap();
-    assert_eq!(dedup_result.action, UpdateAction::Reloaded);
+    assert_eq!(deduplicated_result.action, UpdateAction::Reloaded);
     assert_eq!(pull_calls, 1);
 
     let mut stale_pull_calls = 0_usize;
     let mut up_to_date_pull =
-        |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
+        |_: &str, prefix: &str, _: bool, output: &mut Vec<u8>, _: &mut Vec<u8>| {
             stale_pull_calls += 1;
-            log::write_print(out, &format!("{prefix}Up to date."));
+            log::write_print(output, &format!("{prefix}Up to date."));
             Ok(PullResult::from_outcome(PullOutcome::UpToDate))
         };
     let mut image_id_calls = 0_usize;
@@ -93,7 +97,7 @@ container *b {
         Some(String::from("sha256:new"))
     };
     let mut cache = PullCache::new();
-    let mut stale_out = Vec::new();
+    let mut stale_output = Vec::new();
     let mut runners = UpdateRunners {
         cache: &mut cache,
         pull_image: &mut up_to_date_pull,
@@ -104,7 +108,7 @@ container *b {
         &shared_recipe,
         true,
         &mut runners,
-        &mut stale_out,
+        &mut stale_output,
         &mut stderr,
     )
     .unwrap();
@@ -113,29 +117,30 @@ container *b {
     assert_eq!(stale_result.action, UpdateAction::Reloaded);
     assert_eq!(stale_result.containers[0].outcome, PullOutcome::UpToDate);
     assert_eq!(stale_result.containers[1].outcome, PullOutcome::Updated);
-    let stale_text = String::from_utf8(stale_out).unwrap();
+    let stale_text = String::from_utf8(stale_output).unwrap();
     let notice = "  Container 'shared-b' is running an older image; reloading.";
-    let notice_pos = stale_text
+    let notice_position = stale_text
         .find(notice)
         .expect("expected indented stale-container notice before pod reload");
-    let stop_pos = stale_text
+    let stop_position = stale_text
         .find("  Stop container 'shared-b':\n")
         .expect("expected indented Stop container output");
     assert!(
-        notice_pos < stop_pos,
+        notice_position < stop_position,
         "stale notice must appear before pod reload output:\n{stale_text}"
     );
     assert!(stale_text.contains("  Start container 'shared-b':\n"));
 
     let mut current_cache = PullCache::new();
-    let mut current_out = Vec::new();
-    let mut current_pull = |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
-        log::write_print(out, &format!("{prefix}Up to date."));
-        Ok(PullResult::new(
-            PullOutcome::UpToDate,
-            Some(String::from("sha256:new")),
-        ))
-    };
+    let mut current_output = Vec::new();
+    let mut current_pull =
+        |_: &str, prefix: &str, _: bool, output: &mut Vec<u8>, _: &mut Vec<u8>| {
+            log::write_print(output, &format!("{prefix}Up to date."));
+            Ok(PullResult::new(
+                PullOutcome::UpToDate,
+                Some(String::from("sha256:new")),
+            ))
+        };
     let mut query_all_current = |_: &str| Some(String::from("sha256:new"));
     let mut query_same =
         |_: &str| panic!("seeded post-pull image ID must skip redundant query_image");
@@ -149,29 +154,29 @@ container *b {
         &shared_recipe,
         true,
         &mut current_runners,
-        &mut current_out,
+        &mut current_output,
         &mut stderr,
     )
     .unwrap();
     assert_eq!(current_result.action, UpdateAction::UpToDate);
     assert!(
-        String::from_utf8(current_out)
+        String::from_utf8(current_output)
             .unwrap()
             .contains("  Pod 'Shared Stack' ('shared') is up to date.")
     );
 
     // Failed pull in one container must skip stale-image inspection and keep other outcomes unmutated.
     let mut fail_cache = PullCache::new();
-    let mut fail_out = Vec::new();
+    let mut fail_output = Vec::new();
     let mut fail_calls = 0_usize;
     let mut partial_fail_pull =
-        |_: &str, prefix: &str, _: bool, out: &mut Vec<u8>, _: &mut Vec<u8>| {
+        |_: &str, prefix: &str, _: bool, output: &mut Vec<u8>, _: &mut Vec<u8>| {
             fail_calls += 1;
             if fail_calls == 1 {
-                log::write_print(out, &format!("{prefix}Up to date."));
+                log::write_print(output, &format!("{prefix}Up to date."));
                 Ok(PullResult::from_outcome(PullOutcome::UpToDate))
             } else {
-                log::write_print(out, &format!("{prefix}Failed."));
+                log::write_print(output, &format!("{prefix}Failed."));
                 Ok(PullResult::from_outcome(PullOutcome::Failed))
             }
         };
@@ -197,7 +202,7 @@ container *b {
         &distinct_recipe,
         true,
         &mut fail_runners,
-        &mut fail_out,
+        &mut fail_output,
         &mut stderr,
     )
     .unwrap();

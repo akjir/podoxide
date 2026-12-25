@@ -4,15 +4,15 @@
 //! Handler for `pods recipe [list] [--all]`.
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::core::config::Config;
 use crate::core::context::Context;
-use crate::core::log;
 use crate::core::modes::targets::{self, RecipeInspection, RecipeStatus};
 use crate::core::recipe::Recipe;
 use crate::error::PodError;
+use crate::io::log;
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::format::{self, DEFAULT_TARGET_COLUMN};
 
@@ -44,8 +44,39 @@ struct RecipeListEntry {
 /// # Errors
 ///
 /// Returns [`PodError`] if directory inspection fails.
-pub fn handle(context: &Context) -> Result<(), PodError> {
-    list_with(context, &mut io::stdout().lock())
+pub fn handle<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
+    let recipes_path = &context.config.recipes.path;
+    let configured_recipes = context.config.get_recipes();
+    let unreferenced =
+        collect_unreferenced_files(recipes_path, &configured_recipes, context.flags.all())?;
+    if configured_recipes.is_empty() && unreferenced.is_empty() {
+        log::write_print(stdout, "There are no recipes defined in config.");
+        return Ok(());
+    }
+    let total_count = configured_recipes.len().saturating_add(unreferenced.len());
+    let index_width = total_count.checked_ilog10().unwrap_or(0) as usize + 1;
+    let mut invalid_recipes = Vec::new();
+    if !configured_recipes.is_empty() {
+        log::write_print(stdout, "Recipes:");
+        let (entries, invalid, max_length) =
+            build_configured_entries(&context.config, &configured_recipes, index_width);
+        invalid_recipes = invalid;
+        write_entries(&entries, max_length, stdout);
+    }
+    if !unreferenced.is_empty() {
+        if !configured_recipes.is_empty() {
+            log::write_print(stdout, "");
+        }
+        log::write_print(stdout, "Unlinked Recipe Files:");
+        let (entries, max_length) =
+            build_unreferenced_entries(&unreferenced, configured_recipes.len(), index_width);
+        write_entries(&entries, max_length, stdout);
+    }
+    if !invalid_recipes.is_empty() {
+        log::write_print(stdout, "");
+        log::write_print(stdout, &format::format_recipe_error_hint(&invalid_recipes));
+    }
+    Ok(())
 }
 
 /// Builds the formatted lines, invalid recipe list, and maximum visible line length for all configured recipes.
@@ -53,15 +84,15 @@ pub fn handle(context: &Context) -> Result<(), PodError> {
 fn build_configured_entries<'a>(
     config: &Config,
     configured_recipes: &BTreeSet<&'a str>,
-    total_count: usize,
+    index_width: usize,
 ) -> (Vec<RecipeListEntry>, Vec<&'a str>, usize) {
     let capacity = collection::bounded_capacity(configured_recipes.len(), MAX_COLLECTION_PREALLOC);
     let mut entries = Vec::with_capacity(capacity);
-    let mut invalid_recipes = Vec::with_capacity(capacity);
+    let mut invalid_recipes = Vec::new();
     let mut max_length = 0;
     for (zero_based, &target) in configured_recipes.iter().enumerate() {
         let (entry, is_invalid) =
-            build_single_configured_entry(config, target, zero_based + 1, total_count);
+            build_single_configured_entry(config, target, zero_based + 1, index_width);
         if is_invalid {
             invalid_recipes.push(target);
         }
@@ -80,34 +111,33 @@ fn build_single_configured_entry(
     config: &Config,
     target: &str,
     index: usize,
-    total_count: usize,
+    index_width: usize,
 ) -> (RecipeListEntry, bool) {
-    let prefix = format::format_index_prefix(index, total_count);
     match targets::inspect_recipe(config, target) {
+        RecipeInspection::Error => (
+            RecipeListEntry {
+                line: format!("  {index:>index_width$}) {target}"),
+                status: RecipeStatus::Error.badge(),
+            },
+            true,
+        ),
+        RecipeInspection::NotFound => (
+            RecipeListEntry {
+                line: format!("  {index:>index_width$}) {target}"),
+                status: RecipeStatus::NotFound.badge(),
+            },
+            false,
+        ),
         RecipeInspection::Ok(recipe) => {
             let label = format_recipe_label(target, &recipe);
             (
                 RecipeListEntry {
-                    line: format!("  {prefix} {label}"),
+                    line: format!("  {index:>index_width$}) {label}"),
                     status: RecipeStatus::Ok.badge(),
                 },
                 false,
             )
         }
-        RecipeInspection::NotFound => (
-            RecipeListEntry {
-                line: format!("  {prefix} {target}"),
-                status: RecipeStatus::NotFound.badge(),
-            },
-            false,
-        ),
-        RecipeInspection::Error => (
-            RecipeListEntry {
-                line: format!("  {prefix} {target}"),
-                status: RecipeStatus::Error.badge(),
-            },
-            true,
-        ),
     }
 }
 
@@ -116,15 +146,14 @@ fn build_single_configured_entry(
 fn build_unreferenced_entries(
     unreferenced: &[String],
     start_index: usize,
-    total_count: usize,
+    index_width: usize,
 ) -> (Vec<RecipeListEntry>, usize) {
     let capacity = collection::bounded_capacity(unreferenced.len(), MAX_COLLECTION_PREALLOC);
     let mut entries = Vec::with_capacity(capacity);
     let mut max_length = 0;
     for (offset, file) in unreferenced.iter().enumerate() {
         let index = start_index + offset + 1;
-        let prefix = format::format_index_prefix(index, total_count);
-        let line = format!("  {prefix} {file}");
+        let line = format!("  {index:>index_width$}) {file}");
         let visible_length = line.chars().count();
         if visible_length > max_length {
             max_length = visible_length;
@@ -166,41 +195,6 @@ fn format_recipe_label(target: &str, recipe: &Recipe) -> String {
     }
 }
 
-/// Discovers and writes configured recipes (and optionally unreferenced `.pod` files) to `stdout`.
-fn list_with<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
-    let recipes_path = &context.config.recipes.path;
-    let configured_recipes = context.config.get_recipes();
-    let unreferenced =
-        collect_unreferenced_files(recipes_path, &configured_recipes, context.flags.all())?;
-    if configured_recipes.is_empty() && unreferenced.is_empty() {
-        log::write_print(stdout, "There are no recipes defined in config.");
-        return Ok(());
-    }
-    let total_count = configured_recipes.len().saturating_add(unreferenced.len());
-    let mut invalid_recipes = Vec::new();
-    if !configured_recipes.is_empty() {
-        log::write_print(stdout, "Recipes:");
-        let (entries, invalid, max_length) =
-            build_configured_entries(&context.config, &configured_recipes, total_count);
-        invalid_recipes = invalid;
-        write_entries(&entries, max_length, stdout);
-    }
-    if !unreferenced.is_empty() {
-        if !configured_recipes.is_empty() {
-            log::write_print(stdout, "");
-        }
-        log::write_print(stdout, "Unlinked Recipe Files:");
-        let (entries, max_length) =
-            build_unreferenced_entries(&unreferenced, configured_recipes.len(), total_count);
-        write_entries(&entries, max_length, stdout);
-    }
-    if !invalid_recipes.is_empty() {
-        log::write_print(stdout, "");
-        log::write_print(stdout, &format::format_recipe_error_hint(&invalid_recipes));
-    }
-    Ok(())
-}
-
 /// Writes aligned [`RecipeListEntry`] lines to `stdout`.
 fn write_entries<W: Write>(entries: &[RecipeListEntry], max_length: usize, stdout: &mut W) {
     let target_column = DEFAULT_TARGET_COLUMN.max(max_length.saturating_add(1));
@@ -220,8 +214,9 @@ mod tests {
 
     use crate::core::context::Context;
     use crate::error::PodError;
-    use crate::io::system::fs::{self, TestTempDir};
-    use super::{handle, list_with};
+    use crate::io::system::fs;
+    use crate::io::system::test_support::TestTempDir;
+    use super::handle;
 
     const DESCRIPTION_RECIPE_PSL: &str = "\
 pod super_pod {
@@ -271,7 +266,7 @@ container *simple {
         );
 
         let mut stdout = Vec::new();
-        list_with(&context, &mut stdout).unwrap();
+        handle(&context, &mut stdout).unwrap();
         let output = String::from_utf8(stdout).unwrap();
         assert!(output.contains("Recipes:\n"));
         assert!(
@@ -286,15 +281,13 @@ container *simple {
 
         context.flags.set_all(true);
         let mut all_stdout = Vec::new();
-        list_with(&context, &mut all_stdout).unwrap();
+        handle(&context, &mut all_stdout).unwrap();
         let all_output = String::from_utf8(all_stdout).unwrap();
         assert!(all_output.contains("Recipes:\n"));
         assert!(all_output.contains("\n\nUnlinked Recipe Files:\n"));
         assert!(
             all_output.contains("  3) unlinked_broken.pod                    [UNREFERENCED]\n")
         );
-
-        assert!(handle(&context).is_ok());
     }
 
     #[test]
@@ -306,7 +299,7 @@ container *simple {
         context.config.recipes.path = temp_dir.to_path_buf();
 
         let mut stdout = Vec::new();
-        list_with(&context, &mut stdout).unwrap();
+        handle(&context, &mut stdout).unwrap();
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "There are no recipes defined in config.\n"
@@ -314,7 +307,7 @@ container *simple {
 
         context.flags.set_all(true);
         let mut all_stdout = Vec::new();
-        list_with(&context, &mut all_stdout).unwrap();
+        handle(&context, &mut all_stdout).unwrap();
         let all_output = String::from_utf8(all_stdout).unwrap();
         assert!(!all_output.contains("Recipes:"));
         assert!(all_output.starts_with("Unlinked Recipe Files:\n"));
@@ -324,7 +317,7 @@ container *simple {
 
         std_fs::remove_file(temp_dir.join("orphan.pod")).unwrap();
         let mut empty_all_stdout = Vec::new();
-        list_with(&context, &mut empty_all_stdout).unwrap();
+        handle(&context, &mut empty_all_stdout).unwrap();
         assert_eq!(
             String::from_utf8(empty_all_stdout).unwrap(),
             "There are no recipes defined in config.\n"
@@ -367,7 +360,7 @@ container *simple {
 
         // Without --all (4 items, no leading space on 1..4)
         let mut default_stdout = Vec::new();
-        list_with(&context, &mut default_stdout).unwrap();
+        handle(&context, &mut default_stdout).unwrap();
         let default_output = String::from_utf8(default_stdout).unwrap();
         assert!(
             default_output.contains("  1) frontend                               [NOT FOUND]\n")
@@ -385,7 +378,7 @@ container *simple {
         // With --all (4 configured + 8 unreferenced = 12 items, indices 1..9 padded)
         context.flags.set_all(true);
         let mut all_stdout = Vec::new();
-        list_with(&context, &mut all_stdout).unwrap();
+        handle(&context, &mut all_stdout).unwrap();
         let all_output = String::from_utf8(all_stdout).unwrap();
         assert!(all_output.contains("   1) frontend                              [NOT FOUND]\n"));
         assert!(all_output.contains("   2) missing_recipe                        [NOT FOUND]\n"));
@@ -412,12 +405,11 @@ container *simple {
         let unreadable_dir = temp_dir.join("unreadable");
         std_fs::create_dir_all(&unreadable_dir).unwrap();
         std_fs::set_permissions(&unreadable_dir, std_fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = std_fs::read_dir(&unreadable_dir).is_err();
         context.config.recipes.path = unreadable_dir.clone();
-        let dir_result = list_with(&context, &mut Vec::new());
+        let dir_result = handle(&context, &mut Vec::new());
         std_fs::set_permissions(&unreadable_dir, std_fs::Permissions::from_mode(0o700)).unwrap();
-        if std_fs::read_dir(&unreadable_dir).is_ok() {
-            let _ = dir_result;
-        } else {
+        if blocked {
             assert!(matches!(dir_result, Err(PodError::Io(_))));
         }
     }

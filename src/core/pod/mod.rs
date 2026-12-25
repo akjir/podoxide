@@ -1,26 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pod domain models (`pod` and `command` blocks in `.pod` recipes) and Podman pod lifecycle orchestration.
+//! Pod domain models (`pod` and `command` blocks in `.pod` recipes) and single-pod Podman operations.
 
-mod lifecycle;
-mod update;
+pub(crate) mod validation;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use crate::core::recipe::validation as recipe_validation;
 use crate::error::{PodError, RecipeError};
 use crate::io::exec::command::ExecOutcome;
 use crate::io::exec::podman::{self, CreatePod};
-pub use self::lifecycle::{
-    create, create_with, down, down_with, reload, reload_with, remove, remove_with, restart,
-    restart_with, start, start_with, stop, stop_with, up, up_with,
-};
-pub use self::update::{pull, pull_with, update, update_with};
-pub(crate) use self::update::{pull_with_cache, update_with_cache};
 
 /// Pod configuration and custom command definitions from the `pod` block of a `.pod` recipe.
 #[derive(Clone, Debug, Default)]
@@ -38,103 +30,15 @@ pub struct Pod {
 }
 
 impl Pod {
-    /// Creates a new [`Pod`] with default settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates this pod in Podman (`podman pod create`), writing command output to `stdout` and `stderr`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PodError`] if pod validation, stream writing, or Podman execution fails.
-    pub fn create_with<W: Write, E: Write>(
-        &self,
-        simulate: bool,
-        stdout: &mut W,
-        stderr: &mut E,
-    ) -> Result<ExecOutcome, PodError> {
-        self.validate_create()?;
-        self.create_validated(simulate, stdout, stderr)
-    }
-
-    /// Ensures this pod exists in Podman by checking `pod_exists` and calling [`Self::create_with`] when missing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PodError`] if pod validation, stream writing, or Podman execution fails.
-    pub fn ensure_created_with<W, E, F>(
-        &self,
-        simulate: bool,
-        pod_exists: F,
-        stdout: &mut W,
-        stderr: &mut E,
-    ) -> Result<ExecOutcome, PodError>
-    where
-        W: Write,
-        E: Write,
-        F: FnOnce(&str) -> bool,
-    {
-        self.validate_create()?;
-        let already_created = match self.creation_state.get() {
-            PodCreationState::Created => true,
-            PodCreationState::Simulated => simulate,
-            PodCreationState::Unknown => false,
-        };
-        if already_created {
-            return Ok(ExecOutcome::Succeeded);
-        }
-        if pod_exists(&self.id) {
-            self.creation_state.set(PodCreationState::Created);
-            return Ok(ExecOutcome::Succeeded);
-        }
-        self.create_validated(simulate, stdout, stderr)
-    }
-
-    /// Removes this pod in Podman (`podman pod rm`), writing command output to `stdout` and `stderr`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PodError`] if pod validation, stream writing, or Podman execution fails.
-    pub fn remove_with<W: Write, E: Write>(
-        &self,
-        simulate: bool,
-        stdout: &mut W,
-        stderr: &mut E,
-    ) -> Result<ExecOutcome, PodError> {
-        lifecycle::validate_pod_id(self)?;
-        let prefix = format!("Remove pod '{}' ('{}'): ", self.name, self.id);
-        let outcome = podman::remove_pod(&self.id, &prefix, simulate, stdout, stderr)?;
-        self.creation_state.set(PodCreationState::Unknown);
-        Ok(outcome)
-    }
-
-    /// Stops this pod in Podman (`podman pod stop`), writing command output to `stdout` and `stderr`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PodError`] if pod validation, stream writing, or Podman execution fails.
-    pub fn stop_with<W: Write, E: Write>(
-        &self,
-        simulate: bool,
-        stdout: &mut W,
-        stderr: &mut E,
-    ) -> Result<ExecOutcome, PodError> {
-        lifecycle::validate_pod_id(self)?;
-        let prefix = format!("Stop pod '{}' ('{}'): ", self.name, self.id);
-        podman::stop_pod(&self.id, &prefix, simulate, stdout, stderr)
-    }
-
     /// Validates `self.id`, `self.publish`, and `self.options` before executing `podman pod create`.
     ///
     /// # Errors
     ///
     /// Returns [`RecipeError`] when `self.id`, any `publish` entry, or any `option` value is invalid.
     pub fn validate_create(&self) -> Result<(), RecipeError> {
-        lifecycle::validate_pod_id(self)?;
-        recipe_validation::validate_pod_publish(&self.publish, self.line)?;
-        recipe_validation::validate_pod_options(&self.options, self.line)
+        validation::validate_pod_id(self)?;
+        validation::validate_pod_publish(&self.publish, self.line)?;
+        validation::validate_pod_options(&self.options, self.line)
     }
 
     /// Executes `podman pod create` assuming [`Self::validate_create`] has already succeeded.
@@ -157,14 +61,69 @@ impl Pod {
             stderr,
         )?;
         if outcome == ExecOutcome::Succeeded {
-            let state = if simulate {
-                PodCreationState::Simulated
+            if simulate {
+                if self.creation_state.get() == PodCreationState::Unknown {
+                    self.creation_state.set(PodCreationState::Simulated);
+                }
             } else {
-                PodCreationState::Created
-            };
-            self.creation_state.set(state);
+                self.creation_state.set(PodCreationState::Created);
+            }
         }
         Ok(outcome)
+    }
+
+    /// Ensures this pod exists assuming [`Self::validate_create`] has already succeeded.
+    pub(crate) fn ensure_created_validated<W, E, F>(
+        &self,
+        simulate: bool,
+        pod_exists: F,
+        stdout: &mut W,
+        stderr: &mut E,
+    ) -> Result<ExecOutcome, PodError>
+    where
+        W: Write,
+        E: Write,
+        F: FnOnce(&str) -> bool,
+    {
+        let already_created = match self.creation_state.get() {
+            PodCreationState::Created => true,
+            PodCreationState::Simulated => simulate,
+            PodCreationState::Unknown => false,
+        };
+        if already_created {
+            return Ok(ExecOutcome::Succeeded);
+        }
+        if pod_exists(&self.id) {
+            self.creation_state.set(PodCreationState::Created);
+            return Ok(ExecOutcome::Succeeded);
+        }
+        self.create_validated(simulate, stdout, stderr)
+    }
+
+    /// Removes this pod in Podman assuming `self.id` has already been validated.
+    pub(crate) fn remove_validated<W: Write, E: Write>(
+        &self,
+        simulate: bool,
+        stdout: &mut W,
+        stderr: &mut E,
+    ) -> Result<ExecOutcome, PodError> {
+        let prefix = format!("Remove pod '{}' ('{}'): ", self.name, self.id);
+        let outcome = podman::remove_pod(&self.id, &prefix, simulate, stdout, stderr)?;
+        if !simulate || self.creation_state.get() == PodCreationState::Simulated {
+            self.creation_state.set(PodCreationState::Unknown);
+        }
+        Ok(outcome)
+    }
+
+    /// Stops this pod in Podman assuming `self.id` has already been validated.
+    pub(crate) fn stop_validated<W: Write, E: Write>(
+        &self,
+        simulate: bool,
+        stdout: &mut W,
+        stderr: &mut E,
+    ) -> Result<ExecOutcome, PodError> {
+        let prefix = format!("Stop pod '{}' ('{}'): ", self.name, self.id);
+        podman::stop_pod(&self.id, &prefix, simulate, stdout, stderr)
     }
 }
 
@@ -214,8 +173,170 @@ enum PodCreationState {
 }
 
 #[cfg(test)]
-mod lifecycle_tests;
-#[cfg(test)]
-mod update_tests;
-#[cfg(test)]
-mod validation_tests;
+mod tests {
+    use crate::error::RecipeErrorKind;
+    use crate::io::exec::command::ExecOutcome;
+    use super::{Pod, PodCommand};
+
+    #[test]
+    fn pod_and_pod_command_defaults_equality_and_state_transitions() {
+        let mut pod = Pod::default();
+        assert!(pod.commands.is_empty());
+        assert!(pod.description.is_empty());
+        assert!(pod.id.is_empty());
+        assert_eq!(pod.line, 0);
+        assert!(pod.name.is_empty());
+        assert!(pod.options.is_empty());
+        assert!(pod.path.as_os_str().is_empty());
+        assert!(pod.publish.is_empty());
+        assert!(pod.registry.is_empty());
+
+        let command = PodCommand::new();
+        assert!(command.container.is_empty());
+        assert!(command.description.is_empty());
+        assert!(command.execute.is_empty());
+        assert_eq!(command.line, 0);
+        assert!(command.name.is_empty());
+        assert_eq!(command.user, None);
+
+        pod.id = String::from("si_po");
+        pod.name = String::from("Simple Pod");
+        pod.publish = vec![
+            String::from("127.0.0.1:42:21/TCP"),
+            String::from("127.0.0.1::42"),
+        ];
+        pod.options = vec![
+            String::from("--unknown thing"),
+            String::from("--another"),
+            String::from("unknown"),
+        ];
+        let baseline = pod.clone();
+        assert_eq!(pod, baseline);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        pod.validate_create().unwrap();
+        assert_eq!(
+            pod.create_validated(true, &mut stdout, &mut stderr)
+                .unwrap(),
+            ExecOutcome::Succeeded
+        );
+        assert_eq!(
+            pod, baseline,
+            "Pod equality must remain invariant after create_validated flips creation_state"
+        );
+        assert_eq!(
+            pod.stop_validated(true, &mut stdout, &mut stderr).unwrap(),
+            ExecOutcome::Succeeded
+        );
+        assert_eq!(
+            pod.remove_validated(true, &mut stdout, &mut stderr)
+                .unwrap(),
+            ExecOutcome::Succeeded
+        );
+        let simulated = String::from_utf8(stdout.clone()).unwrap();
+        assert!(simulated.contains(
+            "podman pod create --name si_po --publish 127.0.0.1:42:21/TCP --publish 127.0.0.1::42 --unknown thing --another unknown"
+        ));
+        assert!(simulated.contains("podman pod stop si_po"));
+        assert!(simulated.contains("podman pod rm si_po"));
+
+        let mut ensure_output = Vec::new();
+        pod.ensure_created_validated(true, |_| false, &mut ensure_output, &mut stderr)
+            .unwrap();
+        assert_eq!(pod, baseline);
+        assert_eq!(
+            std::str::from_utf8(&ensure_output).unwrap().lines().count(),
+            2
+        );
+        pod.ensure_created_validated(
+            true,
+            |_| panic!("pod_exists should not be called once pod is marked created"),
+            &mut ensure_output,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&ensure_output).unwrap().lines().count(),
+            2
+        );
+
+        // Simulated creation must not satisfy live ensure_created_validated calls.
+        let mut live_checked = false;
+        let mut live_output = Vec::new();
+        pod.ensure_created_validated(
+            false,
+            |_| {
+                live_checked = true;
+                true
+            },
+            &mut live_output,
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(live_checked);
+        assert!(live_output.is_empty());
+
+        // Simulated remove must preserve Created state.
+        pod.remove_validated(true, &mut stdout, &mut stderr)
+            .unwrap();
+        pod.ensure_created_validated(
+            false,
+            |_| panic!("simulated remove must not clear live Created state"),
+            &mut live_output,
+            &mut stderr,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pod_validate_create_rejects_malformed_id_publish_options_and_zero_line() {
+        let zero_line_pod = Pod {
+            id: String::from("-bad"),
+            ..Pod::default()
+        };
+        let error = zero_line_pod.validate_create().unwrap_err();
+        assert_eq!(error.kind, RecipeErrorKind::InvalidPodId);
+        assert_eq!(error.line, None);
+        assert!(!error.to_string().contains("line 0:"));
+        assert!(!error.to_string().contains("line 1:"));
+
+        let mut bad_publish = Pod {
+            id: String::from("ok_pod"),
+            line: 11,
+            ..Pod::default()
+        };
+        for invalid_publish in [
+            "",
+            "--privileged",
+            "-p",
+            "80:80\nspoof",
+            "80:80\u{202E}",
+            "8080:80/BOGUS",
+            "foo:bar",
+        ] {
+            bad_publish.publish = vec![String::from(invalid_publish)];
+            let error = bad_publish.validate_create().unwrap_err();
+            assert_eq!(error.kind, RecipeErrorKind::InvalidPublish);
+            assert_eq!(error.line, Some(11));
+        }
+
+        let mut bad_option = Pod {
+            id: String::from("ok_pod"),
+            line: 13,
+            ..Pod::default()
+        };
+        for invalid_option in [
+            "",
+            "   ",
+            "--flag\nspoof",
+            "--flag\u{202E}spoof",
+            "--flag\0spoof",
+        ] {
+            bad_option.options = vec![String::from(invalid_option)];
+            let error = bad_option.validate_create().unwrap_err();
+            assert_eq!(error.kind, RecipeErrorKind::InvalidOption);
+            assert_eq!(error.line, Some(13));
+        }
+    }
+}

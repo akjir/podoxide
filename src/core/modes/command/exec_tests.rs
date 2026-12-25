@@ -9,8 +9,9 @@ use crate::core::context::Context;
 use crate::core::pod::PodCommand;
 use crate::core::recipe::{Recipe, tokenizer};
 use crate::error::{CliErrorKind, PodError, RecipeErrorKind};
-use crate::io::system::fs::{self, TestTempDir};
-use super::{exec_command, execute_with, handle};
+use crate::io::system::fs;
+use crate::io::system::test_support::TestTempDir;
+use super::{exec_command, handle};
 
 const COMMANDS_RECIPE_PSL: &str = "\
 pod cmd_pod {
@@ -233,18 +234,36 @@ fn execute_with_rejects_invalid_commands_and_missing_parameters() {
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let empty_error = execute_with(&context, &mut stdout, &mut stderr).unwrap_err();
+    let empty_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
     match empty_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
         other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
     }
 
     context.parameters = vec![String::from("recipe_006_commands")];
-    let one_parameter_error = execute_with(&context, &mut stdout, &mut stderr).unwrap_err();
+    let one_parameter_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
     match one_parameter_error {
         PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
         other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
     }
+
+    context.parameters = vec![
+        String::from("recipe_006_commands"),
+        String::from("add_index"),
+        String::from("extra"),
+    ];
+    let extra_parameter_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
+    assert!(matches!(
+        extra_parameter_error,
+        PodError::Cli(cli_error) if cli_error.kind == CliErrorKind::TooManyArguments
+    ));
+
+    context.parameters = vec![String::from("../escape"), String::from("add_index")];
+    let invalid_target_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
+    assert!(matches!(
+        invalid_target_error,
+        PodError::Cli(cli_error) if cli_error.kind == CliErrorKind::InvalidTarget
+    ));
 
     // Missing CLI command specs must not blame line 1 of the recipe file.
     for invalid_spec in ["unknown", "typo", "0", "99"] {
@@ -252,7 +271,7 @@ fn execute_with_rejects_invalid_commands_and_missing_parameters() {
             String::from("recipe_006_commands"),
             String::from(invalid_spec),
         ];
-        let error = execute_with(&context, &mut stdout, &mut stderr).unwrap_err();
+        let error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
         match error {
             PodError::Recipe(recipe_error) => {
                 assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidCommand);
@@ -295,7 +314,7 @@ fn execute_with_rejects_invalid_commands_and_missing_parameters() {
             String::from(incomplete_recipe),
             String::from(incomplete_recipe),
         ];
-        let error = execute_with(&context, &mut stdout, &mut stderr).unwrap_err();
+        let error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
         match error {
             PodError::Recipe(recipe_error) => {
                 assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidCommand);
@@ -311,7 +330,7 @@ fn execute_with_rejects_invalid_commands_and_missing_parameters() {
         String::from("missing_target_container"),
         String::from("missing_target_container"),
     ];
-    let container_error = execute_with(&context, &mut stdout, &mut stderr).unwrap_err();
+    let container_error = handle(&context, &mut stdout, &mut stderr).unwrap_err();
     match container_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
@@ -370,16 +389,10 @@ fn execute_with_simulates_named_and_indexed_commands() {
         ];
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        execute_with(&context, &mut stdout, &mut stderr).unwrap();
+        handle(&context, &mut stdout, &mut stderr).unwrap();
         assert_eq!(String::from_utf8(stdout).unwrap(), expected_output);
         assert!(stderr.is_empty());
     }
-
-    context.parameters = vec![
-        String::from("recipe_006_commands"),
-        String::from("add_index"),
-    ];
-    assert!(handle(&context).is_ok());
 }
 
 #[test]

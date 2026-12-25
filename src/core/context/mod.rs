@@ -8,11 +8,11 @@ mod flags;
 #[cfg(test)]
 mod tests;
 
-use std::mem;
+use std::io::Write;
 
 use crate::core::config::Config;
-use crate::core::log;
 use crate::error::PodError;
+use crate::io::log;
 pub use self::actions::{
     CommandAction, ConfigAction, ConnectAction, DefaultAction, ImageAction, InitAction, LogsAction,
     Mode, ModeAction, RecipeAction,
@@ -42,30 +42,31 @@ impl Context {
         self.action
     }
 
-    /// Loads `pods.conf` if required by the selected mode action and syncs the `simulate` flag.
+    /// Returns `true` when simulation is enabled via either `general.simulate` or `--simulate`.
+    #[inline]
+    #[must_use]
+    pub const fn is_simulated(&self) -> bool {
+        self.config.simulate || self.flags.simulate()
+    }
+
+    /// Loads `pods.conf` if required by the selected mode action, writing any simulate notice to `stderr`.
     ///
     /// # Errors
     ///
     /// Returns [`PodError`] if loading or validating the configuration fails.
-    pub fn load_config_if_required(&mut self) -> Result<(), PodError> {
+    pub fn load_config_if_required_with<W: Write>(
+        &mut self,
+        stderr: &mut W,
+    ) -> Result<(), PodError> {
         if self.requires_config() {
             let mut loaded = Config::load(&self.config.path)?;
-            loaded.name = mem::take(&mut self.config.name);
-            loaded.path = mem::take(&mut self.config.path);
             loaded.simulate |= self.flags.simulate();
             self.config = loaded;
-            if self.config.simulate && self.supports_simulate() {
-                log::info("Simulate mode is active.");
+            if self.is_simulated() && self.supports_simulate() {
+                log::write_info(stderr, "Simulate mode is active.");
             }
         }
         Ok(())
-    }
-
-    /// Returns the top-level [`Mode`] derived from `self.action`.
-    #[inline]
-    #[must_use]
-    pub const fn mode(&self) -> Mode {
-        self.action.mode()
     }
 
     /// Returns `true` if this context's mode and action require loading and parsing `pods.conf`.

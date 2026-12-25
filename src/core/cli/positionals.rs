@@ -64,13 +64,13 @@ fn parse_command_exec(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    ensure_no_extra_arguments(args, 3)?;
-    let Some(recipe) = args.get(1) else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    ensure_no_extra_arguments(arguments, 3)?;
+    let Some(recipe) = arguments.get(1) else {
         return Err(CliError::new(CliErrorKind::MissingTarget));
     };
     validate_recipe_only_target(recipe)?;
-    let Some(command_name) = args.get(2) else {
+    let Some(command_name) = arguments.get(2) else {
         return Err(CliError::new(CliErrorKind::MissingTarget));
     };
     validate_recipe_only_target(command_name)?;
@@ -85,39 +85,22 @@ fn parse_command_implicit_at(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(recipe) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(recipe) = arguments.first() else {
         return Err(CliError::new(CliErrorKind::MissingTarget));
     };
     validate_recipe_only_target(recipe)?;
-    let Some(command_name) = args.get(1) else {
+    let Some(command_name) = arguments.get(1) else {
         return Ok((
             ModeAction::Command(CommandAction::List),
             drop_prefix(positionals, offset),
         ));
     };
-    ensure_no_extra_arguments(args, 2)?;
+    ensure_no_extra_arguments(arguments, 2)?;
     validate_recipe_only_target(command_name)?;
     Ok((
         ModeAction::Command(CommandAction::Exec),
         drop_prefix(positionals, offset),
-    ))
-}
-
-/// Parses positional arguments for `pods command list <recipe>` starting at `offset`.
-fn parse_command_list(
-    positionals: Vec<String>,
-    offset: usize,
-) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    ensure_no_extra_arguments(args, 2)?;
-    let Some(recipe) = args.get(1) else {
-        return Err(CliError::new(CliErrorKind::MissingTarget));
-    };
-    validate_recipe_only_target(recipe)?;
-    Ok((
-        ModeAction::Command(CommandAction::List),
-        drop_prefix(positionals, offset + 1),
     ))
 }
 
@@ -126,17 +109,23 @@ fn parse_command_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Command(CommandAction::Help), Vec::new()));
     };
     match first.as_str() {
         "exec" => parse_command_exec(positionals, offset),
         "help" => {
-            ensure_no_extra_arguments(args, 1)?;
+            ensure_no_extra_arguments(arguments, 1)?;
             Ok((ModeAction::Command(CommandAction::Help), Vec::new()))
         }
-        "list" => parse_command_list(positionals, offset),
+        "list" => parse_single_target(
+            ModeAction::Command(CommandAction::List),
+            positionals,
+            offset,
+            1,
+            validate_recipe_only_target,
+        ),
         _ => parse_command_implicit_at(positionals, offset),
     }
 }
@@ -146,12 +135,12 @@ fn parse_config_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Config(ConfigAction::Inspect), Vec::new()));
     };
     let action = ConfigAction::from_str(first)?;
-    ensure_no_extra_arguments(args, 1)?;
+    ensure_no_extra_arguments(arguments, 1)?;
     Ok((ModeAction::Config(action), Vec::new()))
 }
 
@@ -160,36 +149,30 @@ fn parse_connect_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Connect(ConnectAction::Help), Vec::new()));
     };
     match first.as_str() {
         "help" => {
-            ensure_no_extra_arguments(args, 1)?;
+            ensure_no_extra_arguments(arguments, 1)?;
             Ok((ModeAction::Connect(ConnectAction::Help), Vec::new()))
         }
-        "shell" => parse_connect_shell(positionals, offset, 1),
-        _ => parse_connect_shell(positionals, offset, 0),
+        "shell" => parse_single_target(
+            ModeAction::Connect(ConnectAction::Shell),
+            positionals,
+            offset,
+            1,
+            validate_container_target,
+        ),
+        _ => parse_single_target(
+            ModeAction::Connect(ConnectAction::Shell),
+            positionals,
+            offset,
+            0,
+            validate_container_target,
+        ),
     }
-}
-
-/// Extracts and validates the container target for `pods connect [shell] <target>` starting at `offset`.
-fn parse_connect_shell(
-    positionals: Vec<String>,
-    offset: usize,
-    target_index: usize,
-) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    ensure_no_extra_arguments(args, target_index + 1)?;
-    let Some(target) = args.get(target_index) else {
-        return Err(CliError::new(CliErrorKind::MissingTarget));
-    };
-    validate_container_target(target)?;
-    Ok((
-        ModeAction::Connect(ConnectAction::Shell),
-        drop_prefix(positionals, offset + target_index),
-    ))
 }
 
 /// Parses positional arguments for `default` mode lifecycle, status, help, and version actions starting at `offset`.
@@ -197,12 +180,12 @@ fn parse_default_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Default(DefaultAction::Help), Vec::new()));
     };
     let action = DefaultAction::from_str(first)?;
-    let targets = args.get(1..).unwrap_or(&[]);
+    let targets = arguments.get(1..).unwrap_or(&[]);
 
     if matches!(action, DefaultAction::Help | DefaultAction::Version) {
         ensure_no_extra_arguments(targets, 0)?;
@@ -222,12 +205,12 @@ fn parse_image_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Image(ImageAction::Help), Vec::new()));
     };
     let action = ImageAction::from_str(first)?;
-    let targets = args.get(1..).unwrap_or(&[]);
+    let targets = arguments.get(1..).unwrap_or(&[]);
 
     match action {
         ImageAction::Help | ImageAction::Prune => {
@@ -252,12 +235,12 @@ fn parse_init_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Init(InitAction::Create), Vec::new()));
     };
     let action = InitAction::from_str(first)?;
-    ensure_no_extra_arguments(args, 1)?;
+    ensure_no_extra_arguments(arguments, 1)?;
     Ok((ModeAction::Init(action), Vec::new()))
 }
 
@@ -266,38 +249,37 @@ fn parse_logs_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Logs(LogsAction::Help), Vec::new()));
     };
     match first.as_str() {
-        "follow" => parse_logs_target(LogsAction::Follow, positionals, offset, 1),
+        "follow" => parse_single_target(
+            ModeAction::Logs(LogsAction::Follow),
+            positionals,
+            offset,
+            1,
+            validate_container_target,
+        ),
         "help" => {
-            ensure_no_extra_arguments(args, 1)?;
+            ensure_no_extra_arguments(arguments, 1)?;
             Ok((ModeAction::Logs(LogsAction::Help), Vec::new()))
         }
-        "show" => parse_logs_target(LogsAction::Show, positionals, offset, 1),
-        _ => parse_logs_target(LogsAction::Show, positionals, offset, 0),
+        "show" => parse_single_target(
+            ModeAction::Logs(LogsAction::Show),
+            positionals,
+            offset,
+            1,
+            validate_container_target,
+        ),
+        _ => parse_single_target(
+            ModeAction::Logs(LogsAction::Show),
+            positionals,
+            offset,
+            0,
+            validate_container_target,
+        ),
     }
-}
-
-/// Extracts and validates the `<recipe>[/<container>]` target for `logs show` or `logs follow` starting at `offset`.
-fn parse_logs_target(
-    action: LogsAction,
-    positionals: Vec<String>,
-    offset: usize,
-    target_index: usize,
-) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    ensure_no_extra_arguments(args, target_index + 1)?;
-    let Some(target) = args.get(target_index) else {
-        return Err(CliError::new(CliErrorKind::MissingTarget));
-    };
-    validate_container_target(target)?;
-    Ok((
-        ModeAction::Logs(action),
-        drop_prefix(positionals, offset + target_index),
-    ))
 }
 
 /// Routes positional arguments starting at `offset` to the mode-specific action parser for `mode`.
@@ -323,43 +305,51 @@ fn parse_recipe_positionals(
     positionals: Vec<String>,
     offset: usize,
 ) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    let Some(first) = args.first() else {
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    let Some(first) = arguments.first() else {
         return Ok((ModeAction::Recipe(RecipeAction::List), Vec::new()));
     };
-    match first.as_str() {
-        "edit" => parse_recipe_target(RecipeAction::Edit, positionals, offset, 1),
+    let (action, target_index) = match first.as_str() {
+        "edit" => (RecipeAction::Edit, 1),
         "help" => {
-            ensure_no_extra_arguments(args, 1)?;
-            Ok((ModeAction::Recipe(RecipeAction::Help), Vec::new()))
+            ensure_no_extra_arguments(arguments, 1)?;
+            return Ok((ModeAction::Recipe(RecipeAction::Help), Vec::new()));
         }
-        "inspect" => parse_recipe_target(RecipeAction::Inspect, positionals, offset, 1),
+        "inspect" => (RecipeAction::Inspect, 1),
         "list" => {
-            ensure_no_extra_arguments(args, 1)?;
-            Ok((ModeAction::Recipe(RecipeAction::List), Vec::new()))
+            ensure_no_extra_arguments(arguments, 1)?;
+            return Ok((ModeAction::Recipe(RecipeAction::List), Vec::new()));
         }
-        "show" => parse_recipe_target(RecipeAction::Show, positionals, offset, 1),
-        _ => parse_recipe_target(RecipeAction::Show, positionals, offset, 0),
-    }
+        "show" => (RecipeAction::Show, 1),
+        _ => (RecipeAction::Show, 0),
+    };
+    parse_single_target(
+        ModeAction::Recipe(action),
+        positionals,
+        offset,
+        target_index,
+        validate_recipe_only_target,
+    )
 }
 
-/// Extracts and validates the `<recipe>` target for `recipe edit`, `recipe inspect`, or `recipe show` starting at `offset`.
-fn parse_recipe_target(
-    action: RecipeAction,
+/// Extracts and validates a single positional target at `offset + target_index` for `action`.
+fn parse_single_target<F>(
+    action: ModeAction,
     positionals: Vec<String>,
     offset: usize,
     target_index: usize,
-) -> Result<(ModeAction, Vec<String>), CliError> {
-    let args = positionals.get(offset..).unwrap_or(&[]);
-    ensure_no_extra_arguments(args, target_index + 1)?;
-    let Some(recipe) = args.get(target_index) else {
+    validate: F,
+) -> Result<(ModeAction, Vec<String>), CliError>
+where
+    F: FnOnce(&str) -> Result<(), CliError>,
+{
+    let arguments = positionals.get(offset..).unwrap_or(&[]);
+    ensure_no_extra_arguments(arguments, target_index + 1)?;
+    let Some(target) = arguments.get(target_index) else {
         return Err(CliError::new(CliErrorKind::MissingTarget));
     };
-    validate_recipe_only_target(recipe)?;
-    Ok((
-        ModeAction::Recipe(action),
-        drop_prefix(positionals, offset + target_index),
-    ))
+    validate(target)?;
+    Ok((action, drop_prefix(positionals, offset + target_index)))
 }
 
 /// Validates a container target (`<target>` or `<recipe>/<container>`) for `connect` and `logs` modes.

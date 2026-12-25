@@ -8,10 +8,11 @@ use std::str::FromStr;
 
 use crate::core::config::Config;
 use crate::core::container::Container;
-use crate::core::log::DebugGuard;
 use crate::core::pod::{Pod, PodCommand};
 use crate::error::{PodError, RecipeErrorKind};
-use crate::io::system::fs::{self as system_fs, TestTempDir};
+use crate::io::log::DebugGuard;
+use crate::io::system::fs as system_fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{Recipe, validation};
 
 fn assert_validate_error(
@@ -22,6 +23,66 @@ fn assert_validate_error(
 ) {
     let error = validation::validate_recipe_inner(recipe, config, file_name).unwrap_err();
     assert_eq!(error.kind, expected_kind, "case: {file_name}");
+}
+
+#[test]
+fn recipe_options_reject_managed_flag_overrides_and_positional_hijacks() {
+    let pod_attacks = [
+        "option extra-arg",
+        "option --name hijacked",
+        "option --name=hijacked",
+        "option -n hijacked",
+        "option --publish 0.0.0.0:22:22",
+        "option -p 22:22",
+        "option -qp 22:22",
+        "option -qn hijacked",
+        "option --replace",
+        "option \"--infra '--publish=0.0.0.0:22:22'\"",
+        "option --infra \"'--publish=0.0.0.0:22:22'\"",
+    ];
+    for attack in pod_attacks {
+        let psl = format!(
+            "pod demo {{\n    name \"Demo\"\n    registry docker.io\n    {attack}\n}}\ncontainer *app {{\n    image alpine:latest\n}}\n"
+        );
+        let error = psl.parse::<Recipe>().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PodError::Recipe(ref recipe_error)
+                    if recipe_error.kind == RecipeErrorKind::InvalidOption
+            ),
+            "expected InvalidOption for pod {attack:?}, got {error:?}"
+        );
+    }
+
+    let container_attacks = [
+        "option attacker.invalid/backdoor:latest",
+        "option --name hijacked",
+        "option --pod other",
+        "option --restart always",
+        "option --volume /:/host",
+        "option -v /etc:/etc:rw",
+        "option -tv /:/host",
+        "option -iv /:/host",
+        "option --replace",
+        "option \"--read-only --privileged\"",
+        "option \"--read-only '--volume=/:/host'\"",
+        "option --read-only \"'--volume=/:/host'\"",
+    ];
+    for attack in container_attacks {
+        let psl = format!(
+            "pod demo {{\n    name \"Demo\"\n    registry docker.io\n}}\ncontainer *app {{\n    image alpine:latest\n    {attack}\n}}\n"
+        );
+        let error = psl.parse::<Recipe>().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PodError::Recipe(ref recipe_error)
+                    if recipe_error.kind == RecipeErrorKind::InvalidOption
+            ),
+            "expected InvalidOption for container {attack:?}, got {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -85,21 +146,21 @@ container *db {
         }
     }
 
-    let mut zero_pod = Pod::new();
+    let mut zero_pod = Pod::default();
     zero_pod.id = String::from("-bad");
     zero_pod.line = 0;
-    let zero_pod_err = zero_pod.validate_create().unwrap_err();
-    assert_eq!(zero_pod_err.line, None);
-    assert!(!zero_pod_err.to_string().contains("line 0:"));
-    assert!(!zero_pod_err.to_string().contains("line 1:"));
+    let zero_pod_error = zero_pod.validate_create().unwrap_err();
+    assert_eq!(zero_pod_error.line, None);
+    assert!(!zero_pod_error.to_string().contains("line 0:"));
+    assert!(!zero_pod_error.to_string().contains("line 1:"));
 
     let mut zero_container = Container::new();
     zero_container.name = String::from("app");
     zero_container.line = 0;
-    let zero_container_err = zero_container.validate().unwrap_err();
-    assert_eq!(zero_container_err.line, None);
-    assert!(!zero_container_err.to_string().contains("line 0:"));
-    assert!(!zero_container_err.to_string().contains("line 1:"));
+    let zero_container_error = zero_container.validate().unwrap_err();
+    assert_eq!(zero_container_error.line, None);
+    assert!(!zero_container_error.to_string().contains("line 0:"));
+    assert!(!zero_container_error.to_string().contains("line 1:"));
 }
 
 #[test]
@@ -476,9 +537,9 @@ container *2 {
         );
     }
 
-    let bad_cmd_path = temp_dir.join("bad_cmd.pod");
+    let bad_command_path = temp_dir.join("bad_cmd.pod");
     system_fs::write_file(
-        &bad_cmd_path,
+        &bad_command_path,
         "\
 pod demo {
     name \"Demo\"
@@ -495,8 +556,8 @@ container *app {
 ",
     )
     .unwrap();
-    let bad_cmd_err = Recipe::inspect(&config_temp, "bad_cmd").unwrap_err();
-    match bad_cmd_err {
+    let bad_command_error = Recipe::inspect(&config_temp, "bad_cmd").unwrap_err();
+    match bad_command_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::ContainerNotFound);
             assert_eq!(
@@ -504,17 +565,17 @@ container *app {
                 Some(6),
                 "command target error must point to the 'container' directive line"
             );
-            let diag = recipe_error.diagnostic.as_ref().unwrap();
-            assert_eq!(diag.line_number, 6);
-            assert_eq!(diag.col_number, 19);
-            assert_eq!(diag.annotation_carets, "                  ^^^^^^^^");
+            let diagnostic = recipe_error.diagnostic.as_ref().unwrap();
+            assert_eq!(diagnostic.line_number, 6);
+            assert_eq!(diagnostic.col_number, 19);
+            assert_eq!(diagnostic.annotation_carets, "                  ^^^^^^^^");
         }
         other => panic!("expected ContainerNotFound at line 6, got {other:?}"),
     }
 
-    let bad_img_path = temp_dir.join("bad_img.pod");
+    let bad_image_path = temp_dir.join("bad_img.pod");
     system_fs::write_file(
-        &bad_img_path,
+        &bad_image_path,
         "\
 pod demo {
     name \"Demo\"
@@ -527,8 +588,8 @@ container *app {
 ",
     )
     .unwrap();
-    let bad_img_err = Recipe::inspect(&config_temp, "bad_img").unwrap_err();
-    match bad_img_err {
+    let bad_image_error = Recipe::inspect(&config_temp, "bad_img").unwrap_err();
+    match bad_image_error {
         PodError::Recipe(recipe_error) => {
             assert_eq!(recipe_error.kind, RecipeErrorKind::InvalidImage);
             assert_eq!(
@@ -536,11 +597,11 @@ container *app {
                 Some(7),
                 "combined registry/image error must point to the 'image' directive line"
             );
-            let diag = recipe_error.diagnostic.as_ref().unwrap();
-            assert_eq!(diag.line_number, 7);
-            assert_eq!(diag.col_number, 11);
+            let diagnostic = recipe_error.diagnostic.as_ref().unwrap();
+            assert_eq!(diagnostic.line_number, 7);
+            assert_eq!(diagnostic.col_number, 11);
             assert_eq!(
-                diag.annotation_carets,
+                diagnostic.annotation_carets,
                 "          ^^^^^^^^^^^^^^^^^^^^^^^^^^"
             );
         }

@@ -3,15 +3,14 @@
 
 //! Handler for `pods version`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::constants::{APP_NAME, APP_VERSION};
-use crate::core::context::Context;
-use crate::core::log;
 use crate::error::PodError;
+use crate::io::log;
 use crate::utilities::format;
 
-/// Formats and outputs the application version string for `pods version`.
+/// Formats and outputs the application version string for `pods version` to `stdout`.
 ///
 /// # Workflow
 ///
@@ -22,30 +21,24 @@ use crate::utilities::format;
 /// # Errors
 ///
 /// Returns `Ok(())` after writing the version output.
-pub fn handle(_context: &Context) -> Result<(), PodError> {
-    write_version(&mut io::stdout().lock());
-    Ok(())
-}
-
-/// Writes the formatted application version string to `writer`.
-fn write_version<W: Write>(writer: &mut W) {
+pub fn handle<W: Write>(stdout: &mut W) -> Result<(), PodError> {
     log::write_print(
-        writer,
+        stdout,
         &format::format_version_header(APP_NAME, APP_VERSION, None),
     );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use crate::core::constants::{APP_NAME, APP_VERSION};
-    use crate::core::context::Context;
     use crate::utilities::format;
-    use super::{handle, write_version};
+    use super::handle;
 
     #[test]
-    fn write_version_and_handle_output_application_version() {
+    fn handle_outputs_application_version() {
         let mut buffer = Vec::new();
-        write_version(&mut buffer);
+        handle(&mut buffer).unwrap();
         let output = String::from_utf8(buffer).unwrap();
 
         assert_eq!(
@@ -55,8 +48,5 @@ mod tests {
                 format::format_version_header(APP_NAME, APP_VERSION, None)
             )
         );
-
-        let context = Context::new();
-        assert!(handle(&context).is_ok());
     }
 }

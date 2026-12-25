@@ -3,28 +3,39 @@
 
 //! Host filesystem operations and bounded file reading and writing.
 
-#[cfg(test)]
-use std::env;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, DirEntry, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-#[cfg(test)]
-use std::ops::Deref;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::process;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::PodError;
 use crate::io::psl::MAX_FILE_BYTES;
 use crate::utilities::path;
 use super::path_resolve;
 
+/// Maximum number of entries collected from a single directory listing.
+pub const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const INITIAL_DIRECTORY_CAPACITY: usize = 16;
-const INITIAL_FILE_CAPACITY: usize = 256;
+#[cfg(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+))]
+const LINUX_O_NOCTTY: i32 = 0o4000;
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+const LINUX_O_NOCTTY: i32 = 0x8000;
+#[cfg(not(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+)))]
+const LINUX_O_NOCTTY: i32 = 0o400;
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "arm",
@@ -59,51 +70,25 @@ const LINUX_O_NONBLOCK: i32 = 0x4000;
     target_arch = "sparc64"
 )))]
 const LINUX_O_NONBLOCK: i32 = 0o4000;
-/// Maximum number of entries collected from a single directory listing.
-pub const MAX_DIRECTORY_ENTRIES: usize = 4096;
-#[cfg(test)]
-static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// RAII temporary directory guard that removes its directory tree when dropped in tests.
-#[cfg(test)]
-pub(crate) struct TestTempDir {
-    path: PathBuf,
+/// Directory entry summary returned for bounded offline path completion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirEntryItem {
+    pub is_dir: bool,
+    pub name: String,
 }
 
-#[cfg(test)]
-impl TestTempDir {
-    /// Creates a unique temporary directory under [`env::temp_dir`] prefixed with `label`.
-    #[must_use]
-    pub(crate) fn new(label: &str) -> Self {
-        let sequence = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("podoxide_{label}_{}_{sequence}", process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create test temp directory");
-        Self { path }
-    }
-}
-
-#[cfg(test)]
-impl AsRef<Path> for TestTempDir {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-#[cfg(test)]
-impl Deref for TestTempDir {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+/// Filesystem entry classification returned by a single `symlink_metadata` check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetEntryKind {
+    /// Entry is an existing directory (not a symlink).
+    Directory,
+    /// Entry does not exist and its parent directory exists.
+    Missing,
+    /// Entry is an existing regular file (not a symlink).
+    RegularFile,
+    /// Entry is a symlink, FIFO, socket, or device node.
+    SymlinkOrSpecial,
 }
 
 /// Wraps an [`io::Error`] with its filesystem path while preserving the [`Error::source`] chain.
@@ -125,55 +110,66 @@ impl Error for PathIoError {
     }
 }
 
+/// Classifies `target_path` via a single `symlink_metadata` check without following symlinks.
+///
+/// # Errors
+///
+/// Returns [`PodError::Io`] if `target_path` is not a regular file target name, its parent
+/// directory is missing when absent, or querying metadata fails.
+pub fn classify_target_entry(target_path: &Path) -> Result<TargetEntryKind, PodError> {
+    if !path::has_regular_target_name(target_path) {
+        return Err(invalid_target_error(target_path));
+    }
+    let metadata = match fs::symlink_metadata(target_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            ensure_parent_directory(target_path)?;
+            return Ok(TargetEntryKind::Missing);
+        }
+        Err(error) => return Err(io_path_error(target_path, error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(TargetEntryKind::SymlinkOrSpecial);
+    }
+    if metadata.is_dir() {
+        return Ok(TargetEntryKind::Directory);
+    }
+    if metadata.is_file() {
+        return Ok(TargetEntryKind::RegularFile);
+    }
+    Ok(TargetEntryKind::SymlinkOrSpecial)
+}
+
 /// Evaluates whether a directory exists at `target_path`.
 #[must_use]
 pub fn directory_exists(target_path: &Path) -> bool {
     if target_path.as_os_str().is_empty() {
         return false;
     }
-    let working_path = path_resolve::resolve_working_path(target_path);
-    fs::metadata(working_path.as_ref()).is_ok_and(|metadata| metadata.is_dir())
-}
-
-/// Verifies that `target_path` either does not exist yet (within an existing parent directory) or is an
-/// existing regular file (and not a symlink or directory).
-///
-/// # Errors
-///
-/// Returns [`PodError::Io`] if `target_path` is a symlink, directory, or special file, or if its parent
-/// directory does not exist.
-pub fn ensure_writable_target(target_path: &Path) -> Result<(), PodError> {
-    if !path::has_regular_target_name(target_path) {
-        return Err(invalid_target_error(target_path));
-    }
-    let working_path = path_resolve::resolve_working_path(target_path);
-    let metadata = match fs::symlink_metadata(working_path.as_ref()) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return ensure_parent_directory(working_path.as_ref());
-        }
-        Err(error) => return Err(io_path_error(target_path, error)),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(invalid_target_error(target_path));
-    }
-    Ok(())
-}
-
-/// Evaluates whether a regular file exists at `target_path`.
-#[must_use]
-pub fn file_exists(target_path: &Path) -> bool {
-    if target_path.as_os_str().is_empty() {
-        return false;
-    }
-    let working_path = path_resolve::resolve_working_path(target_path);
-    fs::metadata(working_path.as_ref()).is_ok_and(|metadata| metadata.is_file())
+    fs::metadata(target_path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Resolves the normalized absolute path for `target_path` without requiring the target to exist on disk.
 #[must_use]
 pub fn get_absolute_path(target_path: &Path) -> PathBuf {
     path_resolve::get_absolute_path(target_path)
+}
+
+/// Lists subdirectories and regular files ending with `extension` inside `directory_path`, bounded by [`MAX_DIRECTORY_ENTRIES`].
+///
+/// Silently returns an empty list when `directory_path` cannot be opened or read.
+#[must_use]
+pub fn list_completion_entries(directory_path: &Path, extension: &str) -> Vec<DirEntryItem> {
+    let Ok(read_dir) = fs::read_dir(directory_path) else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(INITIAL_DIRECTORY_CAPACITY.min(MAX_DIRECTORY_ENTRIES));
+    for entry_result in read_dir.take(MAX_DIRECTORY_ENTRIES) {
+        if let Some(item) = collect_completion_entry(entry_result, extension) {
+            items.push(item);
+        }
+    }
+    items
 }
 
 /// Lists regular file names (including symlinks resolving to regular files) in `target_path`, optionally filtered by `extension` (such as `Some(".pod")`),
@@ -187,13 +183,11 @@ pub fn list_directory(
     target_path: &Path,
     extension: Option<&str>,
 ) -> Result<Vec<String>, PodError> {
-    let working_path = path_resolve::resolve_working_path(target_path);
-    let read_dir =
-        fs::read_dir(working_path.as_ref()).map_err(|error| io_path_error(target_path, error))?;
+    let read_dir = fs::read_dir(target_path).map_err(|error| io_path_error(target_path, error))?;
     let mut entries = Vec::with_capacity(INITIAL_DIRECTORY_CAPACITY.min(MAX_DIRECTORY_ENTRIES));
     for (scanned_count, entry_result) in read_dir.enumerate() {
         if scanned_count >= MAX_DIRECTORY_ENTRIES {
-            return Err(directory_limit_error());
+            return Err(directory_limit_error(target_path));
         }
         collect_matching_entry(target_path, entry_result, extension, &mut entries)?;
     }
@@ -201,19 +195,24 @@ pub fn list_directory(
     Ok(entries)
 }
 
-/// Reads the entire UTF-8 text content of `target_path`, opening non-blocking to avoid FIFO hangs
-/// and enforcing [`MAX_FILE_BYTES`] before and during allocation.
+/// Reads the entire UTF-8 text content of `target_path`, verifying regular-file metadata before and
+/// after opening with `O_NONBLOCK | O_NOCTTY`, and enforcing [`MAX_FILE_BYTES`] before and during allocation.
 ///
 /// # Errors
 ///
 /// Returns [`PodError::Io`] if opening, verifying, or reading `target_path` fails, including
 /// [`io::ErrorKind::FileTooLarge`] when the file size exceeds [`MAX_FILE_BYTES`].
 pub fn read_file(target_path: &Path) -> Result<String, PodError> {
-    let working_path = path_resolve::resolve_working_path(target_path);
+    let pre_metadata =
+        fs::metadata(target_path).map_err(|error| io_path_error(target_path, error))?;
+    ensure_regular_file(target_path, &pre_metadata)?;
+    if pre_metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(file_size_limit_error(target_path));
+    }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(LINUX_O_NONBLOCK)
-        .open(working_path.as_ref())
+        .custom_flags(LINUX_O_NONBLOCK | LINUX_O_NOCTTY)
+        .open(target_path)
         .map_err(|error| io_path_error(target_path, error))?;
     let metadata = file
         .metadata()
@@ -222,8 +221,13 @@ pub fn read_file(target_path: &Path) -> Result<String, PodError> {
     if metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(file_size_limit_error(target_path));
     }
-    let initial_capacity = usize::try_from(metadata.len()).unwrap_or(INITIAL_FILE_CAPACITY);
+    let initial_capacity = usize::try_from(metadata.len()).unwrap_or(MAX_FILE_BYTES);
     read_bounded_utf8(target_path, file, initial_capacity)
+}
+
+/// Removes `target_path` on rollback, ignoring cleanup errors when the path is already absent.
+pub fn remove_file_if_exists(target_path: &Path) {
+    let _ = fs::remove_file(target_path);
 }
 
 /// Atomically creates a new file at `target_path` (`O_CREAT | O_EXCL | O_NOFOLLOW`) and writes `content`.
@@ -237,14 +241,13 @@ pub fn write_file_exclusive(target_path: &Path, content: &str) -> Result<(), Pod
     if !path::has_regular_target_name(target_path) {
         return Err(invalid_target_error(target_path));
     }
-    let working_path = path_resolve::resolve_working_path(target_path);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(LINUX_O_NOFOLLOW)
-        .open(working_path.as_ref())
+        .open(target_path)
         .map_err(|error| io_path_error(target_path, error))?;
-    write_all_or_remove(file, working_path.as_ref(), target_path, content)
+    write_all_or_remove(file, target_path, target_path, content)
 }
 
 /// Writes `content` to `target_path`, creating or truncating the target regular file with `O_NOFOLLOW`.
@@ -254,8 +257,39 @@ pub fn write_file_exclusive(target_path: &Path, content: &str) -> Result<(), Pod
 /// Returns [`PodError::Io`] if `target_path` is a symlink or non-regular file, or if writing fails.
 #[cfg(test)]
 pub(crate) fn write_file(target_path: &Path, content: &str) -> Result<(), PodError> {
-    ensure_writable_target(target_path)?;
+    match classify_target_entry(target_path)? {
+        TargetEntryKind::Missing | TargetEntryKind::RegularFile => {}
+        TargetEntryKind::Directory | TargetEntryKind::SymlinkOrSpecial => {
+            return Err(invalid_target_error(target_path));
+        }
+    }
     write_file_nofollow(target_path, content)
+}
+
+/// Classifies a single directory entry as a directory or regular file matching `extension` for path completion.
+fn collect_completion_entry(
+    entry_result: io::Result<DirEntry>,
+    extension: &str,
+) -> Option<DirEntryItem> {
+    let entry = entry_result.ok()?;
+    let name = entry.file_name().into_string().ok()?;
+    let file_type = entry.file_type().ok()?;
+    let (is_dir, is_file) = if file_type.is_symlink() {
+        let metadata = fs::metadata(entry.path()).ok()?;
+        (metadata.is_dir(), metadata.is_file())
+    } else {
+        (file_type.is_dir(), file_type.is_file())
+    };
+    if is_dir {
+        return Some(DirEntryItem { is_dir: true, name });
+    }
+    if is_file && path::matches_extension(&name, Some(extension)) {
+        return Some(DirEntryItem {
+            is_dir: false,
+            name,
+        });
+    }
+    None
 }
 
 /// Appends a regular-file (or regular-file symlink) directory entry name to `entries` if it is valid UTF-8, matches `extension`, and stays within [`MAX_DIRECTORY_ENTRIES`].
@@ -266,14 +300,13 @@ fn collect_matching_entry(
     entries: &mut Vec<String>,
 ) -> Result<(), PodError> {
     if entries.len() >= MAX_DIRECTORY_ENTRIES {
-        return Err(directory_limit_error());
+        return Err(directory_limit_error(directory_path));
     }
     let entry = entry_result.map_err(|error| io_path_error(directory_path, error))?;
-    let file_name = entry.file_name();
-    let Some(name_str) = file_name.to_str() else {
+    let Ok(name) = entry.file_name().into_string() else {
         return Ok(());
     };
-    if !path::matches_extension(name_str, extension) {
+    if !path::matches_extension(&name, extension) {
         return Ok(());
     }
     let file_type = entry
@@ -285,16 +318,19 @@ fn collect_matching_entry(
     if !is_regular_file {
         return Ok(());
     }
-    entries.push(name_str.to_owned());
+    entries.push(name);
     Ok(())
 }
 
-/// Creates a [`PodError::Io`] indicating that [`MAX_DIRECTORY_ENTRIES`] was exceeded.
-fn directory_limit_error() -> PodError {
-    PodError::from(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "directory entry limit exceeded",
-    ))
+/// Creates a [`PodError::Io`] indicating that [`MAX_DIRECTORY_ENTRIES`] was exceeded for `target_path`.
+fn directory_limit_error(target_path: &Path) -> PodError {
+    io_path_error(
+        target_path,
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("directory entry limit exceeded (maximum {MAX_DIRECTORY_ENTRIES} entries)"),
+        ),
+    )
 }
 
 /// Verifies that the parent directory of `target_path` exists on disk.
@@ -394,13 +430,12 @@ fn write_all_or_remove<W: Write>(
 /// Opens `target_path` for writing with `O_NOFOLLOW`, truncating or creating it, and writes `content`.
 #[cfg(test)]
 fn write_file_nofollow(target_path: &Path, content: &str) -> Result<(), PodError> {
-    let working_path = path_resolve::resolve_working_path(target_path);
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .custom_flags(LINUX_O_NOFOLLOW)
-        .open(working_path.as_ref())
+        .open(target_path)
         .map_err(|error| io_path_error(target_path, error))?;
     file.write_all(content.as_bytes())
         .map_err(|error| io_path_error(target_path, error))?;

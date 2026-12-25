@@ -3,14 +3,13 @@
 
 //! Handler for `pods update <target...>`.
 
-use std::io;
+use std::io::Write;
 
 use crate::core::context::Context;
 use crate::core::modes::update_runner;
-use crate::core::update::{PullCache, SummaryKind, UpdateRunners};
+use crate::core::update::SummaryKind;
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman;
 
 /// Pulls the latest container images for target recipes and reloads the pods when at least one
 /// image was updated (`image update` + conditional `reload`), or pulls and conditionally reloads
@@ -36,58 +35,39 @@ use crate::io::exec::podman;
 ///
 /// Returns [`PodError`] if target expansion or resolution fails, a targeted `.pod` recipe file
 /// cannot be read or validated, or a `podman` pull/reload command fails to spawn.
-pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    let mut cache = PullCache::new();
-    let mut pull_image = podman::pull_image_with_id;
-    let simulate = context.config.simulate;
-    let mut query_container = |container_name: &str| {
-        if simulate {
-            None
-        } else {
-            podman::query_container_image_id(container_name)
-        }
-    };
-    let mut query_image = |image_reference: &str| {
-        if simulate {
-            None
-        } else {
-            podman::query_image_id(image_reference)
-        }
-    };
-    let mut runners = UpdateRunners {
-        cache: &mut cache,
-        pull_image: &mut pull_image,
-        query_container_image: &mut query_container,
-        query_image: &mut query_image,
-    };
-    update_runner::execute_update_with_inspectors(
-        context,
-        SummaryKind::LifecycleUpdate,
-        &mut runners,
-        &mut stdout,
-        &mut stderr,
-    )
+pub fn handle<W: Write, E: Write>(
+    context: &Context,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
+    update_runner::execute_live_update(context, SummaryKind::LifecycleUpdate, stdout, stderr)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use crate::core::config::{Config, DEFAULT_CONFIG_PATH};
+    use crate::core::config::Config;
     use crate::core::context::Context;
     use crate::io::exec::command::ExecOutcome;
+    use crate::io::system::test_support::write_sample_workspace;
     use super::handle;
 
     #[test]
     fn handle_simulates_pod_and_container_updates() {
+        let (_workspace, config_path) = write_sample_workspace("default_update");
         let mut context = Context::new();
-        context.config = Config::load(Path::new(DEFAULT_CONFIG_PATH)).unwrap();
+        context.config = Config::load(&config_path).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
         context.parameters = vec![String::from("@all")];
-        assert_eq!(handle(&context).unwrap(), ExecOutcome::Succeeded);
+        assert_eq!(
+            handle(&context, &mut stdout, &mut stderr).unwrap(),
+            ExecOutcome::Succeeded
+        );
 
         context.parameters = vec![String::from("recipe/db")];
-        assert_eq!(handle(&context).unwrap(), ExecOutcome::Succeeded);
+        assert_eq!(
+            handle(&context, &mut stdout, &mut stderr).unwrap(),
+            ExecOutcome::Succeeded
+        );
     }
 }

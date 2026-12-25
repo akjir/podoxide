@@ -230,10 +230,14 @@ impl TestWorkspace {
         )
     }
 
-    /// Builds a `PATH` value with this workspace's `mock_bin` prepended before the inherited `PATH`.
+    /// Builds a `PATH` value with this workspace's `mock_bin` and compiled `pods` binary directory prepended before the inherited `PATH`.
     #[must_use]
     fn path_env(&self) -> OsString {
         let mut combined = OsString::from(self.mock_bin_dir.as_os_str());
+        if let Some(pods_bin_dir) = Path::new(env!("CARGO_BIN_EXE_pods")).parent() {
+            combined.push(":");
+            combined.push(pods_bin_dir.as_os_str());
+        }
         if let Some(existing) = env::var_os("PATH")
             && !existing.is_empty()
         {

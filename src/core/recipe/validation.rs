@@ -4,117 +4,39 @@
 //! Semantic validation for parsed `.pod` recipes, port publish specifications, pod options, and commands.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::core::config::Config;
-use crate::core::container::Container;
-use crate::core::container::validation as container_validation;
-use crate::core::log;
-use crate::core::pod::{Pod, PodCommand};
+use crate::core::container::{Container, validation as container_validation};
+use crate::core::pod::{Pod, PodCommand, validation as pod_validation};
 use crate::error::{RecipeError, RecipeErrorKind};
-use crate::utilities::{collection, path, string};
+use crate::io::log;
+use crate::utilities::{path, string};
 use super::{Recipe, tokenizer};
 
-/// Parses `value` as a decimal TCP/UDP port number in `1..=65535`.
+/// Evaluates whether `(key, command)` is a populated, well-formed command entry matching [`Recipe::inspect`].
 #[must_use]
-pub(crate) fn parse_valid_port(value: &str) -> Option<u16> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse::<u16>().ok().filter(|&port| port > 0)
+pub(crate) fn is_valid_pod_command(key: &str, command: &PodCommand) -> bool {
+    string::is_valid_identifier(key)
+        && key == command.name
+        && string::is_valid_text(&command.container)
+        && tokenizer::validate_execute_syntax(&command.execute, key, 0).is_ok()
+        && (command.description.is_empty() || string::is_valid_text(&command.description))
+        && command.user.as_deref().is_none_or(string::is_valid_token)
 }
 
-/// Validates that every `pod.options` entry is a safe option argument.
-pub(crate) fn validate_pod_options(options: &[String], line: usize) -> Result<(), RecipeError> {
-    for option in options {
-        if !collection::is_valid_option_value(option) {
-            return Err(RecipeError::at_line_or_none(
-                RecipeErrorKind::InvalidOption,
-                line,
-                option,
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Validates that every `pod.publish` entry is a well-formed Podman `--publish` specification.
-pub(crate) fn validate_pod_publish(publish: &[String], line: usize) -> Result<(), RecipeError> {
-    for entry in publish {
-        if !is_valid_publish_spec(entry) {
-            return Err(RecipeError::at_line_or_none(
-                RecipeErrorKind::InvalidPublish,
-                line,
-                entry,
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Evaluates whether `value` is a valid host bind specification (`<port[-port]>` or `<ip>:[<port[-port]>]`).
-#[must_use]
-pub(super) fn is_valid_host_bind_spec(value: &str) -> bool {
-    if !string::is_valid_token(value) {
-        return false;
-    }
-    if let Some((ip_part, port_part)) = value.rsplit_once(':') {
-        return is_valid_host_ip(ip_part)
-            && (port_part.is_empty() || is_valid_port_or_range(port_part));
-    }
-    is_valid_port_or_range(value)
-}
-
-/// Evaluates whether `value` is a numeric port (`1..=65535`) or ascending port range (`<start>-<end>` with `start <= end`).
-#[must_use]
-pub(super) fn is_valid_port_or_range(value: &str) -> bool {
-    if let Some((start, end)) = value.split_once('-') {
-        return matches!(
-            (parse_valid_port(start), parse_valid_port(end)),
-            (Some(start_port), Some(end_port)) if start_port <= end_port
-        );
-    }
-    parse_valid_port(value).is_some()
-}
-
-/// Evaluates whether `endpoint` is a valid publish endpoint without a `/<proto>` suffix.
-#[must_use]
-pub(super) fn is_valid_publish_endpoint(endpoint: &str) -> bool {
-    if !string::is_valid_token(endpoint) || endpoint.contains('/') {
-        return false;
-    }
-    if let Some((host_part, container_port)) = endpoint.rsplit_once(':') {
-        return is_valid_host_bind_spec(host_part) && is_valid_port_or_range(container_port);
-    }
-    is_valid_port_or_range(endpoint)
-}
-
-/// Normalizes a case-insensitive publish protocol (`TCP` or `UDP`) to uppercase.
-#[must_use]
-pub(super) fn normalize_protocol(value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case("TCP") {
-        return Some("TCP");
-    }
-    if value.eq_ignore_ascii_case("UDP") {
-        return Some("UDP");
-    }
-    None
-}
-
-/// Validates a full `--publish` specification and normalizes any `/<proto>` suffix to uppercase.
-#[must_use]
-pub(super) fn normalize_publish_spec(spec: &str) -> Option<String> {
-    if !string::is_valid_token(spec) {
-        return None;
-    }
-    if let Some((endpoint, raw_protocol)) = spec.split_once('/') {
-        let protocol = normalize_protocol(raw_protocol)?;
-        if !is_valid_publish_endpoint(endpoint) {
-            return None;
-        }
-        return Some(format!("{endpoint}/{protocol}"));
-    }
-    is_valid_publish_endpoint(spec).then(|| spec.to_owned())
+/// Validates a [`PodCommand`] entry and returns its tokenized `execute` argument list.
+///
+/// # Errors
+///
+/// Returns [`RecipeError`] with [`RecipeErrorKind::InvalidCommand`] if any field is missing or
+/// invalid or if `command.execute` fails tokenization or program validation.
+pub(crate) fn validate_pod_command_tokens(
+    key: &str,
+    command: &PodCommand,
+    line: usize,
+) -> Result<Vec<String>, RecipeError> {
+    validate_pod_command_fields(key, command, line)?;
+    tokenizer::validate_execute_tokens(&command.execute, &command.name, line)
 }
 
 /// Validates required pod and container fields, applies default pod paths, and resolves container names.
@@ -140,30 +62,6 @@ pub(super) fn validate_recipe_inner(
     }
     validate_and_resolve_containers(&mut recipe.containers, &recipe.pod)?;
     validate_command_targets(recipe)
-}
-
-/// Evaluates whether `value` is a valid IPv4 literal or bracketed IPv6 literal (`[addr]`).
-#[must_use]
-fn is_valid_host_ip(value: &str) -> bool {
-    if let Some(ipv6) = value
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        return ipv6.parse::<Ipv6Addr>().is_ok();
-    }
-    value.parse::<Ipv4Addr>().is_ok()
-}
-
-/// Evaluates whether `spec` is a complete Podman `--publish` specification string.
-#[must_use]
-fn is_valid_publish_spec(spec: &str) -> bool {
-    if !string::is_valid_token(spec) {
-        return false;
-    }
-    if let Some((endpoint, protocol)) = spec.split_once('/') {
-        return normalize_protocol(protocol).is_some() && is_valid_publish_endpoint(endpoint);
-    }
-    is_valid_publish_endpoint(spec)
 }
 
 /// Validates `pod.path` or populates it from `<config.pods.path>/<pod.id>` when omitted.
@@ -256,6 +154,16 @@ fn validate_pod_command(
     } else {
         command.line
     };
+    validate_pod_command_fields(key, command, line)?;
+    tokenizer::validate_execute_syntax(&command.execute, key, line)
+}
+
+/// Validates all non-tokenized fields (`key`/`name`, `container`, `execute`, `description`, and `user`) of a [`PodCommand`].
+fn validate_pod_command_fields(
+    key: &str,
+    command: &PodCommand,
+    line: usize,
+) -> Result<(), RecipeError> {
     if !string::is_valid_identifier(key) || key != command.name {
         return Err(RecipeError::at_line_or_none(
             RecipeErrorKind::InvalidCommand,
@@ -291,7 +199,6 @@ fn validate_pod_command(
             &command.execute,
         ));
     }
-    tokenizer::validate_execute_syntax(&command.execute, key, line)?;
     if !command.description.is_empty() && !string::is_valid_text(&command.description) {
         return Err(RecipeError::at_line_or_none(
             RecipeErrorKind::InvalidCommand,
@@ -324,22 +231,24 @@ fn validate_pod_commands(
 
 /// Validates pod fields (`id`, `name`, `description`, `registry`, `commands`, `publish`, `options`, and `path`).
 fn validate_pod_fields(pod: &mut Pod, config: &Config, file_name: &str) -> Result<(), RecipeError> {
-    if string::contains_control_or_bidi(&pod.id) {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidPodId,
-            pod.line,
-            &pod.id,
-        ));
+    if !string::is_valid_pod_or_container_name(&pod.id) {
+        if string::contains_control_or_bidi(&pod.id) {
+            return Err(RecipeError::at_line_or_none(
+                RecipeErrorKind::InvalidPodId,
+                pod.line,
+                &pod.id,
+            ));
+        }
+        let normalized_id = string::normalize_name(&pod.id);
+        if !string::is_valid_pod_or_container_name(&normalized_id) {
+            return Err(RecipeError::at_line_or_none(
+                RecipeErrorKind::InvalidPodId,
+                pod.line,
+                &pod.id,
+            ));
+        }
+        pod.id = normalized_id;
     }
-    let normalized_id = string::normalize_name(&pod.id);
-    if !string::is_valid_pod_or_container_name(&normalized_id) {
-        return Err(RecipeError::at_line_or_none(
-            RecipeErrorKind::InvalidPodId,
-            pod.line,
-            &pod.id,
-        ));
-    }
-    pod.id = normalized_id;
 
     validate_pod_name(pod, file_name)?;
 
@@ -366,8 +275,8 @@ fn validate_pod_fields(pod: &mut Pod, config: &Config, file_name: &str) -> Resul
     }
 
     validate_pod_commands(&pod.commands, pod.line)?;
-    validate_pod_publish(&pod.publish, pod.line)?;
-    validate_pod_options(&pod.options, pod.line)?;
+    pod_validation::validate_pod_publish(&pod.publish, pod.line)?;
+    pod_validation::validate_pod_options(&pod.options, pod.line)?;
     resolve_pod_path(pod, config, file_name)
 }
 

@@ -6,11 +6,10 @@ rust-version = "1.88"
 description = "Deterministic Linux CLI tool in pure standard Rust to manage Podman pods and containers via declarative PSL recipes"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/akjir/podoxide"
-homepage = "https://github.com/akjir/podoxide"
 readme = "README.md"
 keywords = ["podman", "containers", "pods", "cli", "linux"]
 categories = ["command-line-utilities", "virtualization"]
-exclude = [".agents/", ".github/", ".test/", "AGENTS.md", "podoxide.code-workspace", "rustfmt.toml"]
+exclude = [".agents/", ".github/", ".test/", "AGENTS.md", "clippy.toml", "podoxide.code-workspace", "rustfmt.toml"]
 
 [lib]
 name = "podoxide"
@@ -30,14 +29,20 @@ unsafe_code = "forbid"
 [lints.clippy]
 cloned_instead_of_copied = "warn"
 dbg_macro = "warn"
+expect_used = "warn"
 implicit_clone = "warn"
 inefficient_to_string = "warn"
 manual_let_else = "warn"
 needless_continue = "warn"
+panic = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
 redundant_else = "warn"
 semicolon_if_nothing_returned = "warn"
 todo = "warn"
 unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
 
 [profile.release]
 opt-level = 3

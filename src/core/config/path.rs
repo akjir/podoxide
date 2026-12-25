@@ -11,9 +11,12 @@ use crate::io::system::fs;
 use crate::utilities::path as path_util;
 use super::{DEFAULT_CONFIG_NAME, DEFAULT_CONFIG_PATH};
 
-/// Extracts the configuration file stem from a raw `.conf` path string if it is structurally valid.
+/// Extracts the configuration file stem from a raw `.conf` path string if it is structurally valid and free of `..` traversal.
 #[must_use]
 pub fn extract_config_stem(raw_value: &str) -> Option<&str> {
+    if path_util::has_parent_dir(Path::new(raw_value)) {
+        return None;
+    }
     let file_name = path_util::validate_raw_target_file_name(raw_value)?;
     let stem = file_name.strip_suffix(".conf").unwrap_or(file_name);
     path_util::has_valid_stem(stem).then_some(stem)
@@ -41,8 +44,7 @@ pub fn resolve_config_path(config: Option<&Path>) -> PathBuf {
     if extract_config_stem(raw).is_none() {
         return PathBuf::from(DEFAULT_CONFIG_PATH);
     }
-    let has_explicit_prefix =
-        raw.starts_with('/') || raw.starts_with("./") || raw.starts_with("../");
+    let has_explicit_prefix = raw.starts_with('/') || raw.starts_with("./");
     let has_conf_extension = raw.ends_with(".conf");
 
     let mut resolved = String::with_capacity(raw.len() + 7);
@@ -81,6 +83,19 @@ pub fn validate_editor(editor: &str) -> Result<&str, PodError> {
     Ok(editor)
 }
 
+/// Validates that `path` is a safe configuration file path and returns its configuration stem.
+pub(crate) fn validate_load_path(path: &Path) -> Result<&str, PodError> {
+    path.to_str()
+        .filter(|raw| raw.ends_with(".conf"))
+        .and_then(extract_config_stem)
+        .ok_or_else(|| {
+            PodError::from(ConfigError::without_line(
+                ConfigErrorKind::InvalidPath,
+                path_util::sanitize_path_token(path),
+            ))
+        })
+}
+
 /// Reads the raw file at `path`, mapping a missing file to [`ConfigErrorKind::NotFound`].
 pub(super) fn read_validated_file(path: &Path) -> Result<String, PodError> {
     match fs::read_file(path) {
@@ -93,17 +108,4 @@ pub(super) fn read_validated_file(path: &Path) -> Result<String, PodError> {
         }
         Err(error) => Err(error),
     }
-}
-
-/// Validates that `path` is a safe configuration file path and returns its configuration stem.
-pub(super) fn validate_load_path(path: &Path) -> Result<&str, PodError> {
-    path.to_str()
-        .filter(|raw| raw.ends_with(".conf") && !path_util::has_parent_dir(path))
-        .and_then(extract_config_stem)
-        .ok_or_else(|| {
-            PodError::from(ConfigError::without_line(
-                ConfigErrorKind::InvalidPath,
-                path_util::sanitize_path_token(path),
-            ))
-        })
 }

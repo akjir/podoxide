@@ -10,14 +10,63 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use crate::core::log::DebugGuard;
 use crate::error::PodError;
+use crate::io::log::DebugGuard;
 use crate::utilities::format;
 use super::{
-    ExecMode, ExecOptions, ExecOutcome, InterruptPolicy, build_command, exec_capture,
+    ChildGuard, ExecMode, ExecOptions, ExecOutcome, InterruptPolicy, build_command, exec_capture,
     exec_capture_bounded, exec_editor_with, exec_with, read_bounded_bytes, run_captured,
     warn_on_exit_failure,
 };
+
+#[test]
+fn child_guard_reaps_on_drop_and_disarms_after_wait_or_explicit_disarm() {
+    let mut dropped_child = build_command("sleep", &["10"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut guard = ChildGuard::new(&mut dropped_child);
+        assert!(guard.try_wait().unwrap().is_none());
+    }
+    assert!(
+        dropped_child.try_wait().unwrap().is_some(),
+        "dropping an armed ChildGuard must kill and reap the child"
+    );
+
+    let mut waited_child = build_command("true", &Vec::<String>::new())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut guard = ChildGuard::new(&mut waited_child);
+        assert!(guard.wait().unwrap().success());
+    }
+
+    let mut disarmed_child = build_command("sleep", &["10"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut guard = ChildGuard::new(&mut disarmed_child);
+        guard.disarm();
+    }
+    assert!(
+        disarmed_child.try_wait().unwrap().is_none(),
+        "disarmed ChildGuard must leave child running on drop"
+    );
+    {
+        let mut cleanup_guard = ChildGuard::new(&mut disarmed_child);
+        cleanup_guard.kill_and_reap();
+    }
+    assert!(disarmed_child.try_wait().unwrap().is_some());
+}
 
 #[test]
 fn exec_capture_handles_success_failure_bounds_and_missing_binary() {
@@ -440,6 +489,54 @@ fn exec_with_routes_streams_bounds_capture_and_handles_sigint_policy() {
     assert_eq!(
         String::from_utf8(sigkill_quiet_stderr).unwrap(),
         "WARNING: Command terminated by signal.\n"
+    );
+
+    assert_eq!(
+        ExecOutcome::from_status(ExitStatus::from_raw(0)),
+        ExecOutcome::Succeeded
+    );
+    assert_eq!(
+        ExecOutcome::from_status(ExitStatus::from_raw(1 << 8)),
+        ExecOutcome::Failed
+    );
+    assert_eq!(
+        ExecOutcome::from_status(ExitStatus::from_raw(2)),
+        ExecOutcome::Failed
+    );
+    assert_eq!(
+        ExecOutcome::from_status_with_policy(
+            ExitStatus::from_raw(2),
+            InterruptPolicy::QuietOnSigint
+        ),
+        ExecOutcome::Succeeded
+    );
+    assert_eq!(
+        ExecOutcome::from_status_with_policy(
+            ExitStatus::from_raw(130 << 8),
+            InterruptPolicy::QuietOnSigint
+        ),
+        ExecOutcome::Succeeded
+    );
+    assert_eq!(
+        ExecOutcome::from_status_with_policy(
+            ExitStatus::from_raw(9),
+            InterruptPolicy::QuietOnSigint
+        ),
+        ExecOutcome::Failed
+    );
+    assert_eq!(
+        ExecOutcome::from_status_with_policy(
+            ExitStatus::from_raw(2),
+            InterruptPolicy::WarnOnInterrupt
+        ),
+        ExecOutcome::Failed
+    );
+    assert_eq!(
+        ExecOutcome::from_status_with_policy(
+            ExitStatus::from_raw(130 << 8),
+            InterruptPolicy::WarnOnInterrupt
+        ),
+        ExecOutcome::Failed
     );
 
     for mode in [ExecMode::Captured, ExecMode::Interactive] {

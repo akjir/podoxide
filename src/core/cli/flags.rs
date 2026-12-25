@@ -5,52 +5,79 @@
 
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::core::config;
 use crate::core::context::{
-    Context, DefaultAction, Flags, ImageAction, LogsAction, Mode, ModeAction, RecipeAction,
+    DefaultAction, Flags, ImageAction, LogsAction, Mode, ModeAction, RecipeAction,
 };
 use crate::error::{CliError, CliErrorKind};
-use crate::utilities::{path, string};
+use crate::utilities::string;
 use super::MAX_CLI_ARGS;
 
 /// Initial capacity pre-allocated for positional CLI arguments.
 const INITIAL_POSITIONALS_CAPACITY: usize = 8;
 
-/// Validates and stores a value-taking CLI flag (`--config`, `--since`, `--tail`, `--until`) into `flags`.
-pub(super) fn apply_flag_value(
-    flags: &mut Flags,
-    flag_name: &str,
-    raw_value: Cow<'_, str>,
-) -> Result<(), CliError> {
-    if string::is_empty_value_literal(&raw_value) {
-        return Err(CliError::with_argument(
-            CliErrorKind::EmptyFlagValue,
-            flag_name,
-        ));
+/// Supported standalone boolean CLI flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoolFlag {
+    All,
+    Debug,
+    Force,
+    Full,
+    Preview,
+    Simulate,
+    Timestamps,
+}
+
+/// Typed CLI flag classification resolved from a `--<name>` token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CliFlag {
+    Bool(BoolFlag),
+    Value(ValueFlag),
+}
+
+impl CliFlag {
+    /// Parses a known `--<name>` CLI flag into its typed [`CliFlag`] variant.
+    #[must_use]
+    fn parse(flag_name: &str) -> Option<Self> {
+        match flag_name {
+            "--all" => Some(Self::Bool(BoolFlag::All)),
+            "--config" => Some(Self::Value(ValueFlag::Config)),
+            "--debug" => Some(Self::Bool(BoolFlag::Debug)),
+            "--force" => Some(Self::Bool(BoolFlag::Force)),
+            "--full" => Some(Self::Bool(BoolFlag::Full)),
+            "--preview" => Some(Self::Bool(BoolFlag::Preview)),
+            "--simulate" => Some(Self::Bool(BoolFlag::Simulate)),
+            "--since" => Some(Self::Value(ValueFlag::Since)),
+            "--tail" => Some(Self::Value(ValueFlag::Tail)),
+            "--timestamps" => Some(Self::Bool(BoolFlag::Timestamps)),
+            "--until" => Some(Self::Value(ValueFlag::Until)),
+            _ => None,
+        }
     }
-    match flag_name {
-        "--config" => {
-            flags.config = Some(parse_config_path(raw_value)?);
-            Ok(())
+}
+
+/// Supported value-taking CLI flags (`--flag=VALUE` or `--flag VALUE`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ValueFlag {
+    Config,
+    Since,
+    Tail,
+    Until,
+}
+
+impl ValueFlag {
+    /// Returns the canonical `--<name>` flag string.
+    #[inline]
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "--config",
+            Self::Since => "--since",
+            Self::Tail => "--tail",
+            Self::Until => "--until",
         }
-        "--since" => {
-            flags.since = Some(parse_log_time_value(flag_name, raw_value)?);
-            Ok(())
-        }
-        "--tail" => {
-            flags.tail = Some(parse_log_tail_value(raw_value)?);
-            Ok(())
-        }
-        "--until" => {
-            flags.until = Some(parse_log_time_value(flag_name, raw_value)?);
-            Ok(())
-        }
-        _ => Err(CliError::with_argument(
-            CliErrorKind::UnknownFlag,
-            flag_name,
-        )),
     }
 }
 
@@ -84,36 +111,73 @@ where
     Ok(positionals)
 }
 
-/// Verifies that all parsed mode-specific and action-specific flags are permitted for `context.action`.
-pub(super) fn validate_mode_flags(context: &Context) -> Result<(), CliError> {
-    if context.flags.all() && !allows_all_flag(context) {
+/// Verifies that all parsed mode-specific and action-specific flags are permitted for `action` and `parameters`.
+pub(super) fn validate_mode_flags(
+    flags: &Flags,
+    action: ModeAction,
+    parameters: &[String],
+) -> Result<(), CliError> {
+    if flags.all() && !allows_all_flag(action, parameters) {
         return unexpected_flag("--all");
     }
-    if context.flags.config.is_some() && context.mode() == Mode::Init {
+    if flags.config.is_some() && action.mode() == Mode::Init {
         return unexpected_flag("--config");
     }
-    if context.flags.full() && context.action != ModeAction::Default(DefaultAction::Status) {
+    if flags.full() && action != ModeAction::Default(DefaultAction::Status) {
         return unexpected_flag("--full");
     }
-    if context.flags.force()
-        && (context.action != ModeAction::Image(ImageAction::Prune) || context.flags.preview())
-    {
+    if flags.force() && (action != ModeAction::Image(ImageAction::Prune) || flags.preview()) {
         return unexpected_flag("--force");
     }
-    if context.flags.preview() && context.action != ModeAction::Image(ImageAction::Prune) {
+    if flags.preview() && action != ModeAction::Image(ImageAction::Prune) {
         return unexpected_flag("--preview");
     }
-    validate_logs_mode_flags(context)
+    validate_logs_mode_flags(flags, action)
 }
 
-/// Evaluates whether `--all` is permitted for the resolved action and target list in `context`.
+/// Evaluates whether `--all` is permitted for the resolved `action` and `parameters`.
 #[must_use]
-const fn allows_all_flag(context: &Context) -> bool {
-    match context.action {
-        ModeAction::Default(DefaultAction::Status) => context.parameters.is_empty(),
+const fn allows_all_flag(action: ModeAction, parameters: &[String]) -> bool {
+    match action {
+        ModeAction::Default(DefaultAction::Status) => parameters.is_empty(),
         ModeAction::Image(ImageAction::Prune) | ModeAction::Recipe(RecipeAction::List) => true,
         _ => false,
     }
+}
+
+/// Enables the resolved [`BoolFlag`] on `flags`.
+fn apply_bool_flag(flags: &mut Flags, flag: BoolFlag) {
+    match flag {
+        BoolFlag::All => flags.set_all(true),
+        BoolFlag::Debug => flags.set_debug(true),
+        BoolFlag::Force => flags.set_force(true),
+        BoolFlag::Full => flags.set_full(true),
+        BoolFlag::Preview => flags.set_preview(true),
+        BoolFlag::Simulate => flags.set_simulate(true),
+        BoolFlag::Timestamps => flags.set_timestamps(true),
+    }
+}
+
+/// Validates and stores `raw_value` for `flag` into `flags`.
+fn apply_value_flag(
+    flags: &mut Flags,
+    flag: ValueFlag,
+    raw_value: Cow<'_, str>,
+) -> Result<(), CliError> {
+    let flag_name = flag.as_str();
+    if string::is_empty_value_literal(&raw_value) {
+        return Err(CliError::with_argument(
+            CliErrorKind::EmptyFlagValue,
+            flag_name,
+        ));
+    }
+    match flag {
+        ValueFlag::Config => flags.config = Some(parse_config_path(raw_value)?),
+        ValueFlag::Since => flags.since = Some(parse_log_time_value(flag_name, raw_value)?),
+        ValueFlag::Tail => flags.tail = Some(parse_log_tail_value(raw_value)?),
+        ValueFlag::Until => flags.until = Some(parse_log_time_value(flag_name, raw_value)?),
+    }
+    Ok(())
 }
 
 /// Consumes and validates the next CLI argument as the value for a space-separated value flag.
@@ -155,9 +219,7 @@ fn os_string_to_string(argument: OsString) -> Result<String, CliError> {
 
 /// Validates a `--config` file path argument and converts it to a [`PathBuf`].
 fn parse_config_path(raw_value: Cow<'_, str>) -> Result<PathBuf, CliError> {
-    if path::has_parent_dir(Path::new(raw_value.as_ref()))
-        || config::extract_config_stem(raw_value.as_ref()).is_none()
-    {
+    if config::extract_config_stem(raw_value.as_ref()).is_none() {
         return Err(CliError::with_argument(
             CliErrorKind::InvalidFlagValue,
             "--config",
@@ -168,16 +230,13 @@ fn parse_config_path(raw_value: Cow<'_, str>) -> Result<PathBuf, CliError> {
 
 /// Parses a `--flag=value` argument token, rejecting `=value` on boolean flags with consistent flag subjects.
 fn parse_equals_flag(flags: &mut Flags, flag_name: &str, raw_value: &str) -> Result<(), CliError> {
-    match flag_name {
-        "--config" | "--since" | "--tail" | "--until" => {
-            apply_flag_value(flags, flag_name, Cow::Borrowed(raw_value))
-        }
-        "--all" | "--debug" | "--force" | "--full" | "--preview" | "--simulate"
-        | "--timestamps" => Err(CliError::with_argument(
+    match CliFlag::parse(flag_name) {
+        Some(CliFlag::Value(flag)) => apply_value_flag(flags, flag, Cow::Borrowed(raw_value)),
+        Some(CliFlag::Bool(_)) => Err(CliError::with_argument(
             CliErrorKind::InvalidFlagValue,
             flag_name,
         )),
-        _ => Err(CliError::with_argument(
+        None => Err(CliError::with_argument(
             CliErrorKind::UnknownFlag,
             flag_name,
         )),
@@ -212,26 +271,20 @@ where
     I: Iterator<Item = T>,
     T: Into<OsString>,
 {
-    match flag_name {
-        "--all" => flags.set_all(true),
-        "--config" | "--since" | "--tail" | "--until" => {
-            let value = consume_next_value(iterator, argument_count, flag_name)?;
-            return apply_flag_value(flags, flag_name, Cow::Owned(value));
+    match CliFlag::parse(flag_name) {
+        Some(CliFlag::Bool(flag)) => {
+            apply_bool_flag(flags, flag);
+            Ok(())
         }
-        "--debug" => flags.set_debug(true),
-        "--force" => flags.set_force(true),
-        "--full" => flags.set_full(true),
-        "--preview" => flags.set_preview(true),
-        "--simulate" => flags.set_simulate(true),
-        "--timestamps" => flags.set_timestamps(true),
-        _ => {
-            return Err(CliError::with_argument(
-                CliErrorKind::UnknownFlag,
-                flag_name,
-            ));
+        Some(CliFlag::Value(flag)) => {
+            let value = consume_next_value(iterator, argument_count, flag.as_str())?;
+            apply_value_flag(flags, flag, Cow::Owned(value))
         }
+        None => Err(CliError::with_argument(
+            CliErrorKind::UnknownFlag,
+            flag_name,
+        )),
     }
-    Ok(())
 }
 
 /// Validates a `--tail` flag value, permitting non-negative ASCII integers or `"all"` (case-insensitive).
@@ -285,21 +338,21 @@ fn unexpected_flag(flag_name: &str) -> Result<(), CliError> {
 }
 
 /// Verifies that log-specific flags (`--since`, `--tail`, `--timestamps`, `--until`) are used only with `logs show` or `logs follow`.
-fn validate_logs_mode_flags(context: &Context) -> Result<(), CliError> {
+fn validate_logs_mode_flags(flags: &Flags, action: ModeAction) -> Result<(), CliError> {
     let allows_logs = matches!(
-        context.action,
+        action,
         ModeAction::Logs(LogsAction::Follow | LogsAction::Show)
     );
-    if context.flags.since.is_some() && !allows_logs {
+    if flags.since.is_some() && !allows_logs {
         return unexpected_flag("--since");
     }
-    if context.flags.tail.is_some() && !allows_logs {
+    if flags.tail.is_some() && !allows_logs {
         return unexpected_flag("--tail");
     }
-    if context.flags.timestamps() && !allows_logs {
+    if flags.timestamps() && !allows_logs {
         return unexpected_flag("--timestamps");
     }
-    if context.flags.until.is_some() && !allows_logs {
+    if flags.until.is_some() && !allows_logs {
         return unexpected_flag("--until");
     }
     Ok(())

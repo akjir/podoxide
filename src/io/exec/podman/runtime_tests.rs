@@ -10,8 +10,8 @@ use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
 use super::{
     ExecContainer, PodLogs, PullOutcome, PullResult, SHELL_FALLBACK_COMMAND,
-    build_container_exec_args, build_pod_logs_args, exec_container, logs_pod, pull_image,
-    pull_image_with, resolve_pull_outcome, should_use_log_color,
+    build_container_exec_args, build_pod_logs_args, exec_container, logs_pod, pull_image_with,
+    pull_image_with_id, resolve_pull_outcome, should_use_log_color,
 };
 
 #[test]
@@ -317,7 +317,7 @@ fn exec_logs_and_pull_validate_inputs_and_support_uppercase_unmanaged_names() {
         "alpine:latest --tls-verify=false",
         "alpine\n",
     ] {
-        let result = pull_image(bad_image, "", true, &mut Vec::new(), &mut Vec::new());
+        let result = pull_image_with_id(bad_image, "", true, &mut Vec::new(), &mut Vec::new());
         assert!(
             matches!(
                 result,
@@ -359,14 +359,15 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
     let mut sim_out = Vec::new();
     let mut sim_err = Vec::new();
     assert_eq!(
-        pull_image(
+        pull_image_with_id(
             "docker.io/alpine:latest",
             "",
             true,
             &mut sim_out,
             &mut sim_err
         )
-        .unwrap(),
+        .unwrap()
+        .outcome,
         PullOutcome::Simulated
     );
     assert_eq!(
@@ -385,25 +386,23 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
     };
     let mut mock_updated_spinner = |arguments: &[&str],
                                     line_prefix: &str,
-                                    is_simulated: bool,
                                     resolve: &mut dyn FnMut(ExecOutcome) -> &'static str,
-                                    out: &mut Vec<u8>,
+                                    stdout_writer: &mut Vec<u8>,
                                     _: &mut Vec<u8>|
      -> Result<(), PodError> {
-        assert!(!is_simulated);
         assert_eq!(arguments, &["pull", "docker.io/alpine:latest"]);
         let suffix = resolve(ExecOutcome::Succeeded);
-        let _ = writeln!(out, "{line_prefix}{suffix}");
+        let _ = writeln!(stdout_writer, "{line_prefix}{suffix}");
         Ok(())
     };
-    let mut updated_out = Vec::new();
+    let mut updated_output = Vec::new();
     let updated_result = pull_image_with(
         "docker.io/alpine:latest",
         "",
         false,
         &mut mock_query,
         &mut mock_updated_spinner,
-        &mut updated_out,
+        &mut updated_output,
         &mut Vec::new(),
     )
     .unwrap();
@@ -412,35 +411,34 @@ fn pull_image_resolves_outcomes_and_prefixes_without_live_podman() {
         PullResult::new(PullOutcome::Updated, Some(String::from("sha256:new")))
     );
     assert_eq!(
-        String::from_utf8(updated_out).unwrap(),
+        String::from_utf8(updated_output).unwrap(),
         "Trying to pull docker.io/alpine:latest... Updated.\n"
     );
 
     let mut mock_fail_spinner = |_: &[&str],
                                  line_prefix: &str,
-                                 _: bool,
                                  resolve: &mut dyn FnMut(ExecOutcome) -> &'static str,
-                                 out: &mut Vec<u8>,
+                                 stdout_writer: &mut Vec<u8>,
                                  _: &mut Vec<u8>|
      -> Result<(), PodError> {
         let suffix = resolve(ExecOutcome::Failed);
-        let _ = writeln!(out, "{line_prefix}{suffix}");
+        let _ = writeln!(stdout_writer, "{line_prefix}{suffix}");
         Ok(())
     };
-    let mut failed_out = Vec::new();
+    let mut failed_output = Vec::new();
     let failed_result = pull_image_with(
         "docker.io/alpine:latest",
         "  Pull 'app'... ",
         false,
         &mut |_| None,
         &mut mock_fail_spinner,
-        &mut failed_out,
+        &mut failed_output,
         &mut Vec::new(),
     )
     .unwrap();
     assert_eq!(failed_result, PullResult::from_outcome(PullOutcome::Failed));
     assert_eq!(
-        String::from_utf8(failed_out).unwrap(),
+        String::from_utf8(failed_output).unwrap(),
         "  Pull 'app'... Failed.\n"
     );
 }

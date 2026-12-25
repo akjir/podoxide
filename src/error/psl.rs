@@ -6,8 +6,8 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use crate::error::diagnostic::{self, DiagnosticError};
-use crate::error::span;
+use super::diagnostic::{self, DiagnosticError};
+use super::span::{self, PslSpanKind};
 
 /// Syntax or resource limit error encountered while parsing a PSL document.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,7 +55,7 @@ impl PslError {
             line_number,
             kind.annotation_text(),
             kind.help_text(),
-            |sanitized_line| span::locate_psl_error_span(sanitized_line, kind, column),
+            |sanitized_line| span::locate_psl_error_span(sanitized_line, kind.span_kind(), column),
         );
         self.diagnostic = Some(Box::new(built));
         self
@@ -162,6 +162,22 @@ impl PslErrorKind {
             }
             Self::UnexpectedToken => "unexpected token",
             Self::UnterminatedString => "unterminated string literal",
+        }
+    }
+
+    /// Returns the diagnostic span resolution strategy for this PSL syntax error kind.
+    #[must_use]
+    const fn span_kind(self) -> PslSpanKind {
+        match self {
+            Self::InvalidBlockHeader => PslSpanKind::InvalidBlockHeader,
+            Self::InvalidEscapeSequence => PslSpanKind::InvalidEscapeSequence,
+            Self::InvalidIdentifier
+            | Self::MissingDirectiveArgument
+            | Self::UnexpectedRootDirective => PslSpanKind::FirstToken,
+            Self::LimitExceeded | Self::UnexpectedToken => PslSpanKind::TrimmedCode,
+            Self::UnclosedBlock => PslSpanKind::UnclosedBlock,
+            Self::UnexpectedClosingBrace => PslSpanKind::UnexpectedClosingBrace,
+            Self::UnterminatedString => PslSpanKind::UnterminatedString,
         }
     }
 }

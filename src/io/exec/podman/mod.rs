@@ -17,12 +17,12 @@ pub use self::lifecycle::{
 };
 pub use self::query::{
     ContainerState, FIELD_DELIMITER, RECORD_DELIMITER, check_version, container_exists,
-    container_running, container_state, pod_exists, query_container_image_id, query_image_id,
-    query_images, query_in_use_images, query_ps_status,
+    container_state, pod_exists, query_container_image_id, query_image_id, query_images,
+    query_in_use_images, query_ps_status,
 };
 pub use self::runtime::{
     ExecContainer, PodLogs, PullOutcome, PullResult, SHELL_FALLBACK_COMMAND, exec_container,
-    logs_pod, pull_image, pull_image_with_id,
+    logs_pod, pull_image_with_id,
 };
 
 /// Podman CLI binary name.
@@ -43,6 +43,12 @@ fn ensure_valid(condition: bool, message: &'static str) -> Result<(), PodError> 
 #[must_use]
 fn run_podman_capture(arguments: &[&str]) -> Option<String> {
     command::exec_capture(PODMAN_BIN, arguments)
+}
+
+/// Executes `podman` with `arguments` and returns captured standard output bounded to `max_bytes` when exit status is `0`.
+#[must_use]
+fn run_podman_capture_bounded(arguments: &[&str], max_bytes: usize) -> Option<String> {
+    command::exec_capture_bounded(PODMAN_BIN, arguments, max_bytes)
 }
 
 /// Executes `podman` with `arguments` using `options`, routing output to `stdout` and `stderr`.

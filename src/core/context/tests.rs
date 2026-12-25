@@ -11,7 +11,7 @@ use std::str::FromStr;
 use crate::core::cli;
 use crate::core::config::{Config, PodsConfig, RecipesConfig};
 use crate::error::{CliError, CliErrorKind};
-use crate::io::system::fs::TestTempDir;
+use crate::io::system::test_support::TestTempDir;
 use super::{
     CommandAction, ConfigAction, ConnectAction, Context, DefaultAction, Flags, ImageAction,
     InitAction, LogsAction, Mode, ModeAction, RecipeAction,
@@ -28,7 +28,9 @@ fn assert_action_simulate_transitions(
     false_context.config.path = simulate_false_path.to_path_buf();
     assert!(false_context.config.simulate);
     assert!(false_context.requires_config());
-    false_context.load_config_if_required().unwrap();
+    false_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert!(
         !false_context.config.simulate,
         "expected simulate=false from config for action {action:?}"
@@ -39,7 +41,9 @@ fn assert_action_simulate_transitions(
     override_context.config.name = String::from("sim_false");
     override_context.config.path = simulate_false_path.to_path_buf();
     override_context.flags.set_simulate(true);
-    override_context.load_config_if_required().unwrap();
+    override_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert!(
         override_context.config.simulate,
         "expected --simulate flag to override simulate=false for action {action:?}"
@@ -50,7 +54,9 @@ fn assert_action_simulate_transitions(
     true_context.config.name = String::from("sim_true");
     true_context.config.path = simulate_true_path.to_path_buf();
     true_context.config.simulate = false;
-    true_context.load_config_if_required().unwrap();
+    true_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert!(
         true_context.config.simulate,
         "expected simulate=true from config for action {action:?}"
@@ -79,7 +85,7 @@ fn flag_states(flags: &Flags) -> [bool; 7] {
 #[test]
 fn context_defaults_and_cli_population() {
     let default_context = Context::new();
-    assert_eq!(default_context.mode(), Mode::Default);
+    assert_eq!(default_context.action().mode(), Mode::Default);
     assert_eq!(
         default_context.action,
         ModeAction::Default(DefaultAction::Help)
@@ -92,8 +98,8 @@ fn context_defaults_and_cli_population() {
     assert_eq!(default_context.config.editor, "");
     assert_eq!(default_context.config.name, "pods");
     assert_eq!(default_context.config.path, PathBuf::from("./pods.conf"));
-    assert_eq!(default_context.config.pods, PodsConfig::new());
-    assert_eq!(default_context.config.recipes, RecipesConfig::new());
+    assert_eq!(default_context.config.pods, PodsConfig::default());
+    assert_eq!(default_context.config.recipes, RecipesConfig::default());
     assert!(default_context.config.simulate);
     assert_eq!(default_context.flags, Flags::new());
     assert!(!default_context.flags.simulate());
@@ -115,14 +121,20 @@ fn context_defaults_and_cli_population() {
     assert!(context.requires_config());
 
     context.config.simulate = false;
-    assert!(context.load_config_if_required().is_err());
+    assert!(
+        context
+            .load_config_if_required_with(&mut Vec::new())
+            .is_err()
+    );
 
     let mut simulate_context = Context::new();
     cli::parse_args(&mut simulate_context, ["--simulate", "up", "example-app"]).unwrap();
     assert!(simulate_context.flags.simulate());
     assert!(simulate_context.config.simulate);
     simulate_context.config.simulate = false;
-    simulate_context.load_config_if_required().unwrap();
+    simulate_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert_eq!(simulate_context.config.editor, "vim");
     assert_eq!(simulate_context.config.name, "pods");
     assert_eq!(simulate_context.config.path, PathBuf::from("./pods.conf"));
@@ -133,7 +145,9 @@ fn context_defaults_and_cli_population() {
     cli::parse_args(&mut init_context, ["init"]).unwrap();
     assert!(!init_context.requires_config());
     init_context.config.simulate = false;
-    init_context.load_config_if_required().unwrap();
+    init_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert!(!init_context.config.simulate);
     assert!(!init_context.flags.simulate());
 
@@ -141,7 +155,9 @@ fn context_defaults_and_cli_population() {
     cli::parse_args(&mut prune_context, ["image", "prune"]).unwrap();
     assert!(prune_context.requires_config());
     prune_context.config.simulate = false;
-    prune_context.load_config_if_required().unwrap();
+    prune_context
+        .load_config_if_required_with(&mut Vec::new())
+        .unwrap();
     assert!(prune_context.config.simulate);
 }
 
@@ -290,9 +306,9 @@ fn display_from_str_and_mode_derivation() {
             "unexpected derived mode for {action:?}"
         );
         assert_eq!(
-            context.mode(),
+            context.action().mode(),
             expected_mode,
-            "unexpected context.mode() for {action:?}"
+            "unexpected context.action().mode() for {action:?}"
         );
         assert_eq!(
             action.to_string(),

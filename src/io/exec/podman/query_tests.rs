@@ -9,14 +9,13 @@ use crate::error::PodError;
 use super::{
     ContainerState, FIELD_DELIMITER, IMAGES_FORMAT, MAX_INSPECT_RECORDS, MAX_VERSION_LINES,
     MAX_VERSION_OUTPUT_BYTES, PS_FORMAT, RECORD_DELIMITER, collect_in_use_images_with,
-    container_exists_with, container_running_with, container_state_with,
-    is_running_container_status, is_supported_version, parse_image_id_output, parse_in_use_output,
-    pod_exists_with, query_container_image_id_with, query_image_id_with, query_images_with,
-    query_ps_status_with,
+    container_exists_with, container_state_with, is_running_container_status, is_supported_version,
+    parse_image_id_output, parse_in_use_output, pod_exists_with, query_container_image_id_with,
+    query_image_id_with, query_images_with, query_ps_status_with,
 };
 
 #[test]
-fn container_running_and_pod_exists_validate_names_with_mock_capture() {
+fn container_state_and_pod_exists_validate_names_with_mock_capture() {
     assert!(is_running_container_status("running"));
     assert!(is_running_container_status("running\n"));
     assert!(is_running_container_status("running\r\n"));
@@ -31,8 +30,14 @@ fn container_running_and_pod_exists_validate_names_with_mock_capture() {
         Some(String::from("running\n"))
     };
 
-    assert!(container_running_with("MyApp_1", &mut running_capture));
-    assert!(container_running_with("simple-1", &mut running_capture));
+    assert_eq!(
+        container_state_with("MyApp_1", &mut running_capture),
+        ContainerState::Running
+    );
+    assert_eq!(
+        container_state_with("simple-1", &mut running_capture),
+        ContainerState::Running
+    );
     assert_eq!(called_names, vec!["MyApp_1", "simple-1"]);
 
     for invalid in [
@@ -46,16 +51,20 @@ fn container_running_and_pod_exists_validate_names_with_mock_capture() {
         "/",
         "*",
     ] {
-        assert!(
-            !container_running_with(invalid, &mut |_| panic!("must reject invalid name")),
-            "expected container_running_with to reject {invalid:?}"
+        assert_eq!(
+            container_state_with(invalid, &mut |_| panic!("must reject invalid name")),
+            ContainerState::NotFound,
+            "expected container_state_with to reject {invalid:?}"
         );
         assert!(
             !container_exists_with(invalid, &mut |_| panic!("must reject invalid name")),
             "expected container_exists_with to reject {invalid:?}"
         );
     }
-    assert!(!container_running_with("missing", &mut |_| None));
+    assert_eq!(
+        container_state_with("missing", &mut |_| None),
+        ContainerState::NotFound
+    );
     assert_eq!(
         container_state_with("MyApp_1", &mut |_| Some(String::from("running\n"))),
         ContainerState::Running

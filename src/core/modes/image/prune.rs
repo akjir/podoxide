@@ -3,14 +3,15 @@
 
 //! Handler for `pods image prune`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 
 use crate::core::context::Context;
-use crate::core::log;
 use crate::error::PodError;
 use crate::io::exec::command::ExecOutcome;
 use crate::io::exec::podman::{self, FIELD_DELIMITER, RECORD_DELIMITER};
+use crate::io::log;
 use crate::io::system::env::{self, ConfirmationInput};
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::format::{self, MAX_FORMATTED_LINE_BYTES};
@@ -32,13 +33,23 @@ struct ImageRecord<'a> {
     tag: &'a str,
 }
 
-/// Aggregated distinct image count, preview entries, total reclaimable bytes, and truncation state for prunable images.
+/// Aggregated distinct image count, preview entries, total reclaimable bytes, and truncation or overflow state for prunable images.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct PruneScan {
     image_count: usize,
     preview_entries: Vec<PreviewEntry>,
+    size_overflow: bool,
     total_bytes: u64,
     truncated: bool,
+}
+
+impl PruneScan {
+    /// Returns `true` when `total_bytes` represents a lower bound due to record truncation or `u64` saturation.
+    #[inline]
+    #[must_use]
+    const fn is_lower_bound(&self) -> bool {
+        self.truncated || self.size_overflow
+    }
 }
 
 /// Previews reclaimable image disk space (`--preview`) or prunes dangling and unused
@@ -47,7 +58,7 @@ struct PruneScan {
 /// # Workflow
 ///
 /// 1. Do not read any `.pod` recipe files.
-/// 2. When `context.flags.preview` is `false` and `context.config.simulate` is `true`,
+/// 2. When `context.flags.preview` is `false` and `context.is_simulated()` is `true`,
 ///    simulate `podman image prune -f` (appending `-a` when `context.flags.all` is `true`).
 /// 3. Otherwise, query in-use container images and candidate images via the Podman API,
 ///    filtering out images attached to existing containers, deduplicating multi-tagged images by
@@ -64,10 +75,12 @@ struct PruneScan {
 ///
 /// Returns [`PodError`] if querying or pruning images via `podman` fails, interactive I/O fails,
 /// or the user declines interactive confirmation.
-pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
+pub fn handle<W: Write, E: Write>(
+    context: &Context,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
     let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
     let mut query_in_use = podman::query_in_use_images;
     let mut query_images = podman::query_images;
     execute_with(
@@ -76,8 +89,8 @@ pub fn handle(context: &Context) -> Result<ExecOutcome, PodError> {
         &mut query_in_use,
         &mut query_images,
         &mut stdin,
-        &mut stdout,
-        &mut stderr,
+        stdout,
+        stderr,
     )
 }
 
@@ -95,12 +108,12 @@ fn append_preview_alias(entry: &mut PreviewEntry, record: &ImageRecord<'_>) {
     let mut tag_count = 0usize;
     for existing in entry.display_name.split(", ") {
         tag_count += 1;
-        if existing == alias || tag_count >= MAX_ALIAS_TAGS_PER_IMAGE {
+        if existing == alias.as_ref() || tag_count >= MAX_ALIAS_TAGS_PER_IMAGE {
             return;
         }
     }
     entry.display_name.push_str(", ");
-    entry.display_name.push_str(&alias);
+    entry.display_name.push_str(alias.as_ref());
 }
 
 /// Prompts the user on `stderr` and reads `reader` to confirm image pruning, returning `Ok(())` only when the user answers `"yes"`.
@@ -124,17 +137,19 @@ fn confirm_prune<R: BufRead, E: Write>(
         "images"
     };
     let formatted_bytes = format::format_bytes(scan.total_bytes);
-    let prompt = if scan.truncated {
-        format!(
-            "Are you sure you want to prune at least {} {scope} {noun} (>= {formatted_bytes})? Type 'yes' to proceed: ",
-            scan.image_count
-        )
+    let size_display = if scan.is_lower_bound() {
+        format!(">= {formatted_bytes}")
     } else {
-        format!(
-            "Are you sure you want to prune {} {scope} {noun} ({formatted_bytes})? Type 'yes' to proceed: ",
-            scan.image_count
-        )
+        formatted_bytes
     };
+    let count_display = if scan.truncated {
+        format!("at least {}", scan.image_count)
+    } else {
+        scan.image_count.to_string()
+    };
+    let prompt = format!(
+        "Are you sure you want to prune {count_display} {scope} {noun} ({size_display})? Type 'yes' to proceed: "
+    );
     env::confirm_prompt(&prompt, input_mode, reader, stderr)
 }
 
@@ -157,7 +172,7 @@ where
 {
     let is_all = context.flags.all();
     let is_preview = context.flags.preview();
-    if !is_preview && context.config.simulate {
+    if !is_preview && context.is_simulated() {
         return podman::prune_images(is_all, PRUNE_PREFIX, true, stdout, stderr);
     }
     let scan = scan_prunable_images(is_all, is_preview, query_in_use, query_images)?;
@@ -169,7 +184,7 @@ where
         preview::write_preview_results(
             &scan.preview_entries,
             scan.total_bytes,
-            scan.truncated,
+            scan.is_lower_bound(),
             stdout,
         );
         if scan.truncated {
@@ -178,6 +193,11 @@ where
                 &format!(
                     "Output truncated to {MAX_PREVIEW_RECORDS} images; total reclaimable space is a lower bound."
                 ),
+            );
+        } else if scan.size_overflow {
+            log::write_warning(
+                stderr,
+                "Total reclaimable space exceeded 64-bit byte limit; displayed total is a lower bound.",
             );
         }
         return Ok(ExecOutcome::Succeeded);
@@ -188,19 +208,24 @@ where
     podman::prune_images(is_all, PRUNE_PREFIX, false, stdout, stderr)
 }
 
-/// Resolves the human-readable image label (`<id>`, `<repo>:<tag>`, or `<repo>`) for `record`.
+/// Resolves the human-readable image label (`<id>`, `<repo>:<tag>`, or `<repo>`) for `record`, borrowing zero-copy when no tag join is required.
 #[must_use]
-fn format_display_name(record: &ImageRecord<'_>) -> String {
-    if record.repository == NONE_MARKER {
-        return String::from(record.id);
+fn format_display_name<'a>(record: &ImageRecord<'a>) -> Cow<'a, str> {
+    if record.repository.is_empty() || record.repository == NONE_MARKER {
+        let fallback = if record.id.is_empty() {
+            record.long_id
+        } else {
+            record.id
+        };
+        return Cow::Borrowed(fallback);
     }
-    if record.tag != NONE_MARKER {
-        return format!("{}:{}", record.repository, record.tag);
+    if !record.tag.is_empty() && record.tag != NONE_MARKER {
+        return Cow::Owned(format!("{}:{}", record.repository, record.tag));
     }
-    String::from(record.repository)
+    Cow::Borrowed(record.repository)
 }
 
-/// Parses `line` and returns the [`ImageRecord`] when it is not in `in_use_images`.
+/// Parses `line` and returns the [`ImageRecord`] when neither `long_id` nor `id` is in `in_use_images`.
 #[must_use]
 fn parse_candidate_record<'a>(
     line: &'a str,
@@ -210,7 +235,9 @@ fn parse_candidate_record<'a>(
         return None;
     }
     let record = parse_image_record(line)?;
-    if in_use_images.contains(record.long_id) {
+    if (!record.long_id.is_empty() && in_use_images.contains(record.long_id))
+        || (!record.id.is_empty() && in_use_images.contains(record.id))
+    {
         return None;
     }
     Some(record)
@@ -219,8 +246,10 @@ fn parse_candidate_record<'a>(
 /// Parses a control-delimited `podman images` record into an [`ImageRecord`].
 #[must_use]
 fn parse_image_record(record: &str) -> Option<ImageRecord<'_>> {
-    let (id, rest) = record.split_once(FIELD_DELIMITER)?;
-    let (long_id, rest) = rest.split_once(FIELD_DELIMITER)?;
+    let (raw_id, rest) = record.split_once(FIELD_DELIMITER)?;
+    let (raw_long_id, rest) = rest.split_once(FIELD_DELIMITER)?;
+    let id = raw_id.trim();
+    let long_id = raw_long_id.trim();
     if id.is_empty() && long_id.is_empty() {
         return None;
     }
@@ -238,6 +267,49 @@ fn parse_image_record(record: &str) -> Option<ImageRecord<'_>> {
         size,
         tag,
     })
+}
+
+/// Deduplicates and records a single candidate `record` into `scan`, returning `false` when [`MAX_PREVIEW_RECORDS`] is exceeded.
+fn process_prunable_record<'a>(
+    record: ImageRecord<'a>,
+    include_entries: bool,
+    seen_ids: &mut BTreeMap<&'a str, usize>,
+    scan: &mut PruneScan,
+) -> bool {
+    let dedup_key = if record.long_id.is_empty() {
+        record.id
+    } else {
+        record.long_id
+    };
+    if let Some(&entry_index) = seen_ids.get(dedup_key) {
+        if include_entries && let Some(entry) = scan.preview_entries.get_mut(entry_index) {
+            append_preview_alias(entry, &record);
+        }
+        return true;
+    }
+    if scan.image_count >= MAX_PREVIEW_RECORDS {
+        scan.truncated = true;
+        return false;
+    }
+    let entry_index = scan.preview_entries.len();
+    seen_ids.insert(dedup_key, entry_index);
+    scan.image_count += 1;
+    let parsed_bytes = format::parse_size_to_bytes(record.size);
+    match scan.total_bytes.checked_add(parsed_bytes) {
+        Some(total) => scan.total_bytes = total,
+        None => {
+            scan.total_bytes = u64::MAX;
+            scan.size_overflow = true;
+        }
+    }
+    if include_entries {
+        scan.preview_entries.push(PreviewEntry {
+            created: String::from(record.created),
+            display_name: format_display_name(&record).into_owned(),
+            size: String::from(record.size),
+        });
+    }
+    true
 }
 
 /// Queries Podman via `query_in_use` and `query_images`, filters out in-use images, deduplicates multi-tagged images by `long_id`, and accumulates the prunable image count, reclaimable bytes, and optional preview entries.
@@ -267,6 +339,7 @@ where
     let mut scan = PruneScan {
         image_count: 0,
         preview_entries,
+        size_overflow: false,
         total_bytes: 0,
         truncated: false,
     };
@@ -277,33 +350,8 @@ where
         let Some(record) = parse_candidate_record(record_text, &in_use_images) else {
             continue;
         };
-        let dedup_key = if record.long_id.is_empty() {
-            record.id
-        } else {
-            record.long_id
-        };
-        if let Some(&entry_index) = seen_ids.get(dedup_key) {
-            if include_entries {
-                append_preview_alias(&mut scan.preview_entries[entry_index], &record);
-            }
-            continue;
-        }
-        if scan.image_count >= MAX_PREVIEW_RECORDS {
-            scan.truncated = true;
+        if !process_prunable_record(record, include_entries, &mut seen_ids, &mut scan) {
             break;
-        }
-        let entry_index = scan.preview_entries.len();
-        seen_ids.insert(dedup_key, entry_index);
-        scan.image_count += 1;
-        scan.total_bytes = scan
-            .total_bytes
-            .saturating_add(format::parse_size_to_bytes(record.size));
-        if include_entries {
-            scan.preview_entries.push(PreviewEntry {
-                created: String::from(record.created),
-                display_name: format_display_name(&record),
-                size: String::from(record.size),
-            });
         }
     }
 

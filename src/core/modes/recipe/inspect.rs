@@ -3,12 +3,13 @@
 
 //! Handler for `pods recipe inspect <recipe>`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::context::Context;
-use crate::core::log;
+use crate::core::modes::targets;
 use crate::core::recipe::Recipe;
 use crate::error::PodError;
+use crate::io::log;
 
 /// Loads and validates a single registered `.pod` recipe file, printing a confirmation message
 /// when valid or returning a diagnostic error when invalid.
@@ -24,13 +25,8 @@ use crate::error::PodError;
 ///
 /// Returns [`PodError`] if `<recipe>` is missing, invalid, or not registered in `pods.conf`,
 /// or if [`Recipe::inspect`] reports a file or PSL validation error.
-pub fn handle(context: &Context) -> Result<(), PodError> {
-    inspect_with(context, &mut io::stdout().lock())
-}
-
-/// Validates `<recipe>` via [`Recipe::inspect`] and writes the success status to `stdout`.
-fn inspect_with<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
-    let recipe_name = super::extract_registered_recipe(context)?;
+pub fn handle<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
+    let recipe_name = targets::require_registered_recipe_name(context)?;
     Recipe::inspect(&context.config, recipe_name)?;
     log::write_print(stdout, &format!("Recipe '{recipe_name}' is valid."));
     Ok(())
@@ -40,8 +36,9 @@ fn inspect_with<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodEr
 mod tests {
     use crate::core::context::Context;
     use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
-    use crate::io::system::fs::{self, TestTempDir};
-    use super::{handle, inspect_with};
+    use crate::io::system::fs;
+    use crate::io::system::test_support::TestTempDir;
+    use super::handle;
 
     const VALID_RECIPE: &str = "\
 pod nginx {
@@ -76,14 +73,14 @@ container *app {
         );
 
         let mut stdout = Vec::new();
-        let missing_target = inspect_with(&context, &mut stdout).unwrap_err();
+        let missing_target = handle(&context, &mut stdout).unwrap_err();
         match missing_target {
             PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
             other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
         }
 
         context.parameters = vec![String::from("unregistered")];
-        let unregistered = inspect_with(&context, &mut stdout).unwrap_err();
+        let unregistered = handle(&context, &mut stdout).unwrap_err();
         match unregistered {
             PodError::Config(config_error) => {
                 assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -92,7 +89,7 @@ container *app {
         }
 
         context.parameters = vec![String::from("missing")];
-        let not_found = inspect_with(&context, &mut stdout).unwrap_err();
+        let not_found = handle(&context, &mut stdout).unwrap_err();
         match not_found {
             PodError::Recipe(recipe_error) => {
                 assert_eq!(recipe_error.kind, RecipeErrorKind::NotFound);
@@ -101,7 +98,7 @@ container *app {
         }
 
         context.parameters = vec![String::from("broken")];
-        let broken_error = inspect_with(&context, &mut stdout).unwrap_err();
+        let broken_error = handle(&context, &mut stdout).unwrap_err();
         match broken_error {
             PodError::Recipe(recipe_error) => {
                 assert_eq!(recipe_error.kind, RecipeErrorKind::UnknownDirective);
@@ -111,11 +108,10 @@ container *app {
         }
 
         context.parameters = vec![String::from("nginx")];
-        inspect_with(&context, &mut stdout).unwrap();
+        handle(&context, &mut stdout).unwrap();
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "Recipe 'nginx' is valid.\n"
         );
-        assert!(handle(&context).is_ok());
     }
 }

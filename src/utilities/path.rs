@@ -6,8 +6,7 @@
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::MAX_ERROR_TOKEN_BYTES;
-use crate::utilities::string;
+use super::string::{self, MAX_ERROR_TOKEN_BYTES};
 
 /// Constructs a full file or directory path from `base_dir`, `file_name`, and `file_extension`.
 #[must_use]
@@ -209,7 +208,8 @@ pub fn sanitize_path_token(path: &Path) -> String {
 /// Evaluates whether `stem` is non-empty after trimming and contains at least one non-dot byte.
 #[must_use]
 pub(crate) fn has_valid_stem(stem: &str) -> bool {
-    !stem.trim().is_empty() && !stem.bytes().all(|byte| byte == b'.')
+    let trimmed = stem.trim();
+    !trimmed.is_empty() && !trimmed.bytes().all(|byte| byte == b'.')
 }
 
 /// Validates structural invariants of a raw target path string and returns its terminal file name.

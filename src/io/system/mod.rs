@@ -6,3 +6,5 @@
 pub mod env;
 pub mod fs;
 mod path_resolve;
+#[cfg(test)]
+pub(crate) mod test_support;

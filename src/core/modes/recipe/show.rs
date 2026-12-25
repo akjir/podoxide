@@ -3,12 +3,13 @@
 
 //! Handler for `pods recipe [show] <recipe>`.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use crate::core::context::Context;
-use crate::core::log;
+use crate::core::modes::targets;
 use crate::core::recipe::Recipe;
 use crate::error::PodError;
+use crate::io::log;
 
 /// Reads a single `.pod` recipe file and outputs its raw contents prefixed with 1-based line
 /// numbers.
@@ -26,19 +27,9 @@ use crate::error::PodError;
 ///
 /// Returns [`PodError`] if `<recipe>` is not registered in `pods.conf` or if reading the
 /// `.pod` file from disk fails.
-pub fn handle(context: &Context) -> Result<(), PodError> {
-    show_with(context, &mut io::stdout().lock())
-}
-
-/// Validates the target recipe, reads the raw `.pod` file, and writes numbered lines to `stdout`.
-///
-/// # Errors
-///
-/// Returns [`PodError`] if `<recipe>` is missing, invalid, or not registered in `pods.conf`,
-/// `context.config.recipes.path` is invalid, or reading `<recipes.path>/<recipe>.pod` fails.
-fn show_with<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
-    let recipe_name = super::extract_registered_recipe(context)?;
-    let recipe_path = super::build_recipe_path(&context.config.recipes.path, recipe_name)?;
+pub fn handle<W: Write>(context: &Context, stdout: &mut W) -> Result<(), PodError> {
+    let recipe_name = targets::require_registered_recipe_name(context)?;
+    let recipe_path = targets::build_recipe_path(&context.config.recipes.path, recipe_name)?;
     let content = Recipe::read_file(&recipe_path)?;
     log::write_numbered_lines(stdout, &content);
     Ok(())
@@ -50,8 +41,9 @@ mod tests {
 
     use crate::core::context::Context;
     use crate::error::{CliErrorKind, ConfigErrorKind, PodError, RecipeErrorKind};
-    use crate::io::system::fs::{self, TestTempDir};
-    use super::{handle, show_with};
+    use crate::io::system::fs;
+    use crate::io::system::test_support::TestTempDir;
+    use super::handle;
 
     #[test]
     fn show_with_outputs_numbered_lines_without_parsing_psl() {
@@ -75,13 +67,11 @@ mod tests {
         context.parameters = vec![String::from("recipe_002_no_pod")];
 
         let mut stdout = Vec::new();
-        show_with(&context, &mut stdout).unwrap();
+        handle(&context, &mut stdout).unwrap();
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
             "  1: return {\n  2:     name = \"nopod\",\n  3: }\n"
         );
-
-        assert!(handle(&context).is_ok());
     }
 
     #[test]
@@ -101,14 +91,14 @@ mod tests {
         );
 
         let mut stdout = Vec::new();
-        let missing_target = show_with(&context, &mut stdout).unwrap_err();
+        let missing_target = handle(&context, &mut stdout).unwrap_err();
         match missing_target {
             PodError::Cli(cli_error) => assert_eq!(cli_error.kind, CliErrorKind::MissingTarget),
             other => panic!("expected PodError::Cli(MissingTarget), got {other:?}"),
         }
 
         context.parameters = vec![String::from("unknown")];
-        let unregistered = show_with(&context, &mut stdout).unwrap_err();
+        let unregistered = handle(&context, &mut stdout).unwrap_err();
         match unregistered {
             PodError::Config(config_error) => {
                 assert_eq!(config_error.kind, ConfigErrorKind::RecipeNotFound);
@@ -117,7 +107,7 @@ mod tests {
         }
 
         context.parameters = vec![String::from("recipe_000_unknown")];
-        let missing_file = show_with(&context, &mut stdout).unwrap_err();
+        let missing_file = handle(&context, &mut stdout).unwrap_err();
         match missing_file {
             PodError::Recipe(recipe_error) => {
                 assert_eq!(recipe_error.kind, RecipeErrorKind::NotFound);
@@ -126,7 +116,7 @@ mod tests {
         }
 
         context.parameters = vec![String::from("dir_recipe")];
-        let non_regular = show_with(&context, &mut stdout).unwrap_err();
+        let non_regular = handle(&context, &mut stdout).unwrap_err();
         assert!(matches!(non_regular, PodError::Io(_)));
     }
 }

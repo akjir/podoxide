@@ -12,7 +12,8 @@ use std::str::FromStr;
 use crate::core::config::Config;
 use crate::core::container::{Container, VolumeMount};
 use crate::error::{PodError, RecipeErrorKind};
-use crate::io::system::fs::{self as system_fs, TestTempDir};
+use crate::io::system::fs as system_fs;
+use crate::io::system::test_support::TestTempDir;
 use super::{Recipe, parser, validation};
 
 #[test]
@@ -92,18 +93,12 @@ fn load_root_recipe_pod_and_temp_recipes() {
         app_container.commands,
         vec![String::from("start-server.sh")]
     );
-    assert_eq!(
-        root_recipe.resolve_container("*app").unwrap().name,
-        "example-stack-app"
-    );
+    assert_eq!(root_recipe.resolve_container_index("*app").unwrap(), 1);
     assert_eq!(
         root_recipe.resolve_container_name("*app").unwrap(),
         "example-stack-app"
     );
-    assert_eq!(
-        root_recipe.resolve_container("1").unwrap().name,
-        "example-stack-db"
-    );
+    assert_eq!(root_recipe.resolve_container_index("1").unwrap(), 0);
     assert_eq!(
         root_recipe.resolve_container_name("1").unwrap(),
         "example-stack-db"
@@ -121,7 +116,6 @@ fn load_root_recipe_pod_and_temp_recipes() {
             .to_string()
             .contains("Recipe error: recipe file not found:")
     );
-    assert!(!Recipe::file_exists(&temp_dir, "missing_recipe"));
     let missing_path = temp_dir.join("missing_recipe.pod");
     assert!(matches!(
         Recipe::read_file(&missing_path),
@@ -137,7 +131,7 @@ fn load_root_recipe_pod_and_temp_recipes() {
     let non_utf8_recipe_path = PathBuf::from(OsString::from_vec(vec![
         b'/', b't', 0xFF, b'.', b'p', b'o', b'd',
     ]));
-    for invalid_read_path in [
+    let invalid_read_paths = [
         temp_dir.as_ref(),
         Path::new(""),
         Path::new("."),
@@ -159,7 +153,8 @@ fn load_root_recipe_pod_and_temp_recipes() {
         Path::new("/tmp/app\n.pod"),
         Path::new("/tmp/\u{202E}app.pod"),
         non_utf8_recipe_path.as_path(),
-    ] {
+    ];
+    for invalid_read_path in invalid_read_paths {
         let invalid_read_error = Recipe::read_file(invalid_read_path).unwrap_err();
         match invalid_read_error {
             PodError::Recipe(error) => assert_eq!(error.kind, RecipeErrorKind::InvalidPath),
@@ -179,7 +174,6 @@ fn load_root_recipe_pod_and_temp_recipes() {
         ".hidden.pod",
         "app.extra.pod",
     ] {
-        assert!(!Recipe::file_exists(&temp_dir, invalid_name));
         let invalid_target_error = parser::load(&temp_dir, invalid_name).unwrap_err();
         match invalid_target_error {
             PodError::Recipe(error) => assert_eq!(error.kind, RecipeErrorKind::InvalidPath),
@@ -188,7 +182,6 @@ fn load_root_recipe_pod_and_temp_recipes() {
     }
 
     for invalid_dir in [Path::new("../escape"), Path::new("/bad:dir")] {
-        assert!(!Recipe::file_exists(invalid_dir, "webapp"));
         let invalid_dir_error = parser::load(invalid_dir, "webapp").unwrap_err();
         match invalid_dir_error {
             PodError::Recipe(error) => assert_eq!(error.kind, RecipeErrorKind::InvalidPath),
@@ -235,8 +228,6 @@ container {
 }
 ";
     system_fs::write_file(&valid_path, webapp_content).unwrap();
-    assert!(Recipe::file_exists(&temp_dir, "webapp"));
-    assert!(Recipe::file_exists(&temp_dir, "webapp.pod"));
     assert_eq!(Recipe::read_file(&valid_path).unwrap(), webapp_content);
 
     let (mut loaded, _, _) = parser::load(&temp_dir, "webapp.pod").unwrap();
@@ -317,12 +308,12 @@ fn resolve_container_rejects_empty_wildcard_and_handles_unvalidated_recipes() {
     dash_container.image = String::from("alpine:latest");
     resolve_recipe.containers.push(dash_container);
 
-    let wildcard_err = resolve_recipe.resolve_container("*").unwrap_err();
-    assert_eq!(wildcard_err.kind, RecipeErrorKind::ContainerNotFound);
-    assert_eq!(wildcard_err.line, None);
+    let wildcard_error = resolve_recipe.resolve_container_name("*").unwrap_err();
+    assert_eq!(wildcard_error.kind, RecipeErrorKind::ContainerNotFound);
+    assert_eq!(wildcard_error.line, None);
     assert_eq!(
-        resolve_recipe.resolve_container(" 1 ").unwrap().name,
-        resolve_recipe.resolve_container("1").unwrap().name
+        resolve_recipe.resolve_container_name(" 1 ").unwrap(),
+        resolve_recipe.resolve_container_name("1").unwrap()
     );
 
     let unvalidated_no_pod =

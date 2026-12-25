@@ -7,22 +7,61 @@ use std::io::Write;
 
 use crate::core::container::{self, Container};
 use crate::core::context::Context;
-use crate::core::log;
 use crate::core::modes::targets;
-use crate::core::pod::{self, Pod};
+use crate::core::pod::Pod;
+use crate::core::recipe;
 use crate::core::update::{
     ContainerUpdateResult, PullCache, PullRunner, SummaryKind, SummaryScope, UpdateAction,
     UpdateRunners, UpdateSummary,
 };
 use crate::error::{CliError, CliErrorKind, PodError};
 use crate::io::exec::command::ExecOutcome;
-use crate::io::exec::podman::PullResult;
+use crate::io::exec::podman::{self, PullOutcome, PullResult};
+use crate::io::log;
+
+/// Wires live Podman image pull and inspection callbacks and executes a pod or container update batch, writing output to `stdout` and `stderr`.
+///
+/// # Errors
+///
+/// Returns [`PodError`] if target resolution, recipe validation, or command spawning fails.
+pub(crate) fn execute_live_update<W: Write, E: Write>(
+    context: &Context,
+    kind: SummaryKind,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<ExecOutcome, PodError> {
+    let mut cache = PullCache::new();
+    let mut pull_image = podman::pull_image_with_id;
+    let inspect_live = kind == SummaryKind::LifecycleUpdate && !context.is_simulated();
+    let mut query_container = |container_name: &str| {
+        if inspect_live {
+            podman::query_container_image_id(container_name)
+        } else {
+            None
+        }
+    };
+    let mut query_image = |image_reference: &str| {
+        if inspect_live {
+            podman::query_image_id(image_reference)
+        } else {
+            None
+        }
+    };
+    let mut runners = UpdateRunners {
+        cache: &mut cache,
+        pull_image: &mut pull_image,
+        query_container_image: &mut query_container,
+        query_image: &mut query_image,
+    };
+    execute_update_with_inspectors(context, kind, &mut runners, stdout, stderr)
+}
 
 /// Resolves targets from `context`, runs pod or container updates/pulls via `pull_image` with shared pull deduplication, and renders the grouped `Update Summary:` to `stdout`.
 ///
 /// # Errors
 ///
 /// Returns [`PodError`] if target resolution, recipe validation, or command spawning fails.
+#[cfg(test)]
 pub(crate) fn execute_update_with<W, E, P>(
     context: &Context,
     kind: SummaryKind,
@@ -90,14 +129,18 @@ where
     C: FnMut(&str) -> Option<String>,
     I: FnMut(&str) -> Option<String>,
 {
-    if log::is_debug_enabled() {
-        log::debug(&format!("Targets   - {}", context.parameters.join(" ")));
-    }
     let specs = targets::collect_container_specs(context)?;
-    let (recipes, resolved) = targets::resolve_container_targets(&context.config, &specs)?;
+    if log::is_debug_enabled() {
+        log::write_debug(
+            stderr,
+            &targets::format_bounded_target_list("Targets   - ", &context.parameters),
+        );
+    }
+    let resolved = targets::resolve_container_targets(&context.config, &specs)?;
+    let simulate = context.is_simulated();
     let mut summary = UpdateSummary::new(kind, SummaryScope::Container);
-    for (index, &(recipe_name, container_index)) in resolved.iter().enumerate() {
-        let Some(recipe) = recipes.get(recipe_name) else {
+    for (index, &(recipe_name, container_index)) in resolved.targets.iter().enumerate() {
+        let Some(recipe) = resolved.recipes.get(recipe_name) else {
             continue;
         };
         let Some(container) = recipe.containers.get(container_index) else {
@@ -110,7 +153,7 @@ where
             kind,
             container,
             &recipe.pod,
-            context.config.simulate,
+            simulate,
             runners,
             stdout,
             stderr,
@@ -138,22 +181,23 @@ where
 {
     let expanded = targets::expand_pod_targets(context)?;
     let recipes = targets::load_target_recipes(&context.config, &expanded)?;
+    let simulate = context.is_simulated();
     let mut summary = UpdateSummary::new(kind, SummaryScope::Pod);
     for (index, recipe) in recipes.iter().enumerate() {
         if index > 0 {
             log::write_print(stdout, "");
         }
         let result = match kind {
-            SummaryKind::ImagePull => pod::pull_with_cache(
+            SummaryKind::ImagePull => recipe::pull_with_cache(
                 recipe,
-                context.config.simulate,
+                simulate,
                 runners.cache,
                 runners.pull_image,
                 stdout,
                 stderr,
             )?,
             SummaryKind::LifecycleUpdate => {
-                pod::update_with_cache(recipe, context.config.simulate, runners, stdout, stderr)?
+                recipe::update_with_cache(recipe, simulate, runners, stdout, stderr)?
             }
         };
         summary.record_pod(&result);
@@ -194,10 +238,13 @@ where
                 stdout,
                 stderr,
             )?;
-            Ok(ContainerUpdateResult {
-                action: UpdateAction::UpToDate,
-                record,
-            })
+            let action = match record.outcome {
+                PullOutcome::Failed => UpdateAction::Failed,
+                PullOutcome::Simulated => UpdateAction::Simulated,
+                PullOutcome::UpToDate => UpdateAction::UpToDate,
+                PullOutcome::Updated => UpdateAction::Updated,
+            };
+            Ok(ContainerUpdateResult { action, record })
         }
         SummaryKind::LifecycleUpdate => {
             container::update_with_cache(container, pod, simulate, runners, stdout, stderr)

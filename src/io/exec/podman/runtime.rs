@@ -9,22 +9,22 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 
 use crate::error::PodError;
-use crate::io::exec::command::{ExecMode, ExecOptions, ExecOutcome, InterruptPolicy};
-use crate::io::exec::spinner;
+use crate::io::exec::command::{self, ExecMode, ExecOptions, ExecOutcome, InterruptPolicy};
+use crate::io::exec::spinner::{self, SpinnerOptions};
 use crate::utilities::collection::{self, MAX_COLLECTION_PREALLOC};
 use crate::utilities::string;
 use super::query;
 
-/// Base argument count (`exec`, `-it`, `-u`, `<user>`, `<container>`) for `podman exec`.
-const BASE_CONTAINER_EXEC_ARG_COUNT: usize = 5;
-/// Upper bound on the number of arguments passed to `podman pod logs`.
-const MAX_POD_LOGS_ARGS: usize = 16;
 /// Command-line arguments executed inside a container to launch an interactive `bash` or `sh` shell.
 pub const SHELL_FALLBACK_COMMAND: [&str; 3] = [
     "sh",
     "-c",
     "if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh",
 ];
+/// Base argument count (`exec`, `-it`, `-u`, `<user>`, `<container>`) for `podman exec`.
+const BASE_CONTAINER_EXEC_ARG_COUNT: usize = 5;
+/// Upper bound on the number of arguments passed to `podman pod logs`.
+const MAX_POD_LOGS_ARGS: usize = 16;
 
 /// Parameters for executing a command inside a running container via [`exec_container`] (`podman exec`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,8 +58,9 @@ pub enum PullOutcome {
 
 impl PullOutcome {
     /// Returns the terminal spinner completion suffix for live `podman pull` output.
+    #[inline]
     #[must_use]
-    const fn spinner_suffix(self) -> &'static str {
+    pub(crate) const fn spinner_suffix(self) -> &'static str {
         match self {
             Self::Failed => "Failed.",
             Self::Simulated => "Simulated.",
@@ -145,8 +146,12 @@ pub fn logs_pod<W: Write, E: Write>(
     stderr: &mut E,
 ) -> Result<ExecOutcome, PodError> {
     validate_pod_logs(request)?;
-    let no_color = env::var_os("NO_COLOR");
-    let use_color = should_use_log_color(simulate, io::stdout().is_terminal(), no_color.as_deref());
+    let use_color = if simulate {
+        true
+    } else {
+        let no_color = env::var_os("NO_COLOR");
+        should_use_log_color(false, io::stdout().is_terminal(), no_color.as_deref())
+    };
     let arguments = build_pod_logs_args(request, use_color);
     let interrupt_policy = if request.follow {
         InterruptPolicy::QuietOnSigint
@@ -166,22 +171,6 @@ pub fn logs_pod<W: Write, E: Write>(
     )
 }
 
-/// Executes `podman pull <image_reference>` while displaying progress and inspecting the local image ID before and after to report [`PullOutcome`].
-///
-/// # Errors
-///
-/// Returns [`PodError`] if `image_reference` is invalid or spawning `podman pull` fails.
-pub fn pull_image<W: Write, E: Write>(
-    image_reference: &str,
-    prefix: &str,
-    simulate: bool,
-    stdout: &mut W,
-    stderr: &mut E,
-) -> Result<PullOutcome, PodError> {
-    pull_image_with_id(image_reference, prefix, simulate, stdout, stderr)
-        .map(|result| result.outcome)
-}
-
 /// Executes `podman pull <image_reference>` while displaying progress and returns both [`PullOutcome`] and the post-pull local image ID.
 ///
 /// # Errors
@@ -194,21 +183,24 @@ pub fn pull_image_with_id<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<PullResult, PodError> {
+    let is_tty = !simulate && spinner::is_spinner_tty();
     let mut query_id = query::query_image_id;
     let mut run_spinner = |arguments: &[&str],
                            line_prefix: &str,
-                           is_simulated: bool,
                            resolve: &mut dyn FnMut(ExecOutcome) -> &'static str,
-                           out: &mut W,
-                           err: &mut E| {
+                           stdout_writer: &mut W,
+                           stderr_writer: &mut E| {
         spinner::exec_spinner_with(
             super::PODMAN_BIN,
             arguments,
-            line_prefix,
-            is_simulated,
+            &SpinnerOptions {
+                is_tty,
+                prefix: line_prefix,
+                simulate: false,
+            },
             resolve,
-            out,
-            err,
+            stdout_writer,
+            stderr_writer,
         )
     };
     pull_image_with(
@@ -249,10 +241,7 @@ fn build_container_exec_args<'a, S: AsRef<str>>(
             arguments.push("-i");
         }
     }
-    if let Some(user) = request.user {
-        arguments.push("-u");
-        arguments.push(user);
-    }
+    append_flag_pair(&mut arguments, "-u", request.user);
     arguments.push(request.container_name);
     for token in request.command {
         arguments.push(token.as_ref());
@@ -286,10 +275,7 @@ fn build_pod_logs_args<'a>(request: &'a PodLogs<'a>, use_color: bool) -> Vec<&'a
     if request.timestamps {
         arguments.push("--timestamps");
     }
-    if let Some(container) = request.container_name {
-        arguments.push("-c");
-        arguments.push(container);
-    }
+    append_flag_pair(&mut arguments, "-c", request.container_name);
     arguments.push(request.pod_name);
     arguments
 }
@@ -311,7 +297,6 @@ where
     R: FnMut(
         &[&str],
         &str,
-        bool,
         &mut dyn FnMut(ExecOutcome) -> &'static str,
         &mut W,
         &mut E,
@@ -322,15 +307,12 @@ where
         "invalid image reference",
     )?;
     if simulate {
-        let mut simulated_summary = |_: ExecOutcome| PullOutcome::Simulated.spinner_suffix();
-        run_spinner(
+        command::write_simulated_command(
+            super::PODMAN_BIN,
             &["pull", image_reference],
             prefix,
-            true,
-            &mut simulated_summary,
             stdout,
-            stderr,
-        )?;
+        );
         return Ok(PullResult::from_outcome(PullOutcome::Simulated));
     }
     let pull_prefix = if prefix.is_empty() {
@@ -354,7 +336,6 @@ where
     run_spinner(
         &["pull", image_reference],
         &pull_prefix,
-        false,
         &mut resolve,
         stdout,
         stderr,

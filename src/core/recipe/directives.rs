@@ -5,12 +5,12 @@
 
 use std::path::PathBuf;
 
-use crate::core::container::validation as container_validation;
-use crate::core::container::{self, VolumeMount};
+use crate::core::container::{self, VolumeMount, validation as container_validation};
+use crate::core::pod::validation as pod_validation;
 use crate::error::{RecipeError, RecipeErrorKind};
 use crate::io::psl::{PslBlock, PslDirective};
+use crate::utilities::option::{self, OptionTarget};
 use crate::utilities::{collection, path, string};
-use super::validation;
 
 /// Maximum repeated directive or sub-block entries permitted in a single recipe block.
 pub(super) const MAX_ENTRIES_PER_BLOCK: usize = 1024;
@@ -58,7 +58,8 @@ pub(super) fn parse_container_name_arg(block: &PslBlock<'_>) -> Result<String, R
             RecipeErrorKind::InvalidContainerName,
             block.line,
             raw_name,
-        ));
+        )
+        .with_arg_index(1));
     }
     let normalized = string::normalize_name(raw_name);
     let is_valid = match normalized.strip_prefix('*') {
@@ -70,7 +71,8 @@ pub(super) fn parse_container_name_arg(block: &PslBlock<'_>) -> Result<String, R
             RecipeErrorKind::InvalidContainerName,
             block.line,
             raw_name,
-        ));
+        )
+        .with_arg_index(1));
     }
     Ok(normalized)
 }
@@ -111,10 +113,11 @@ pub(super) fn parse_multi_text_directive(
     Ok(())
 }
 
-/// Appends `1..N` validated `option` directive arguments from `directive` into `target`.
+/// Appends `1..N` validated `option` directive arguments from `directive` into `target` for `option_target`.
 pub(super) fn parse_option_directive(
     target: &mut Vec<String>,
     directive: &PslDirective<'_>,
+    option_target: OptionTarget,
 ) -> Result<(), RecipeError> {
     if directive.arguments.is_empty() {
         return Err(RecipeError::with_token(
@@ -130,22 +133,24 @@ pub(super) fn parse_option_directive(
         directive.name,
         RecipeErrorKind::InvalidOption,
     )?;
+    if let Some(invalid_index) =
+        option::find_invalid_option_index(&directive.arguments, option_target)
+        && let Some(invalid_argument) = directive.arguments.get(invalid_index)
+    {
+        return Err(RecipeError::with_token(
+            RecipeErrorKind::InvalidOption,
+            directive.line,
+            invalid_argument.as_ref(),
+        )
+        .with_arg_index(invalid_index + 1));
+    }
     let additional = collection::bounded_capacity(
         directive.arguments.len(),
         collection::MAX_COLLECTION_PREALLOC,
     );
     target.reserve(additional);
-    for (index, argument) in directive.arguments.iter().enumerate() {
-        let value = argument.as_ref();
-        if !collection::is_valid_option_value(value) {
-            return Err(RecipeError::with_token(
-                RecipeErrorKind::InvalidOption,
-                directive.line,
-                value,
-            )
-            .with_arg_index(index + 1));
-        }
-        target.push(value.to_owned());
+    for argument in &directive.arguments {
+        target.push(argument.as_ref().to_owned());
     }
     Ok(())
 }
@@ -161,19 +166,17 @@ pub(super) fn parse_pod_id_arg(block: &PslBlock<'_>) -> Result<String, RecipeErr
     };
     let raw_id = argument.as_ref();
     if string::contains_control_or_bidi(raw_id) {
-        return Err(RecipeError::with_token(
-            RecipeErrorKind::InvalidPodId,
-            block.line,
-            raw_id,
-        ));
+        return Err(
+            RecipeError::with_token(RecipeErrorKind::InvalidPodId, block.line, raw_id)
+                .with_arg_index(1),
+        );
     }
     let normalized = string::normalize_name(raw_id);
     if !string::is_valid_pod_or_container_name(&normalized) {
-        return Err(RecipeError::with_token(
-            RecipeErrorKind::InvalidPodId,
-            block.line,
-            raw_id,
-        ));
+        return Err(
+            RecipeError::with_token(RecipeErrorKind::InvalidPodId, block.line, raw_id)
+                .with_arg_index(1),
+        );
     }
     Ok(normalized)
 }
@@ -195,7 +198,8 @@ pub(super) fn parse_pod_name_directive(
             RecipeErrorKind::InvalidPodName,
             directive.line,
             token,
-        ));
+        )
+        .with_arg_index(1));
     }
     Ok(value.trim().to_owned())
 }
@@ -208,11 +212,10 @@ pub(super) fn parse_pod_path_directive(
     mark_seen(seen, SEEN_POD_PATH, directive)?;
     let value = parse_single_argument(directive)?;
     if !path::is_valid_directory_path(value) {
-        return Err(RecipeError::with_token(
-            RecipeErrorKind::InvalidPath,
-            directive.line,
-            value,
-        ));
+        return Err(
+            RecipeError::with_token(RecipeErrorKind::InvalidPath, directive.line, value)
+                .with_arg_index(1),
+        );
     }
     Ok(PathBuf::from(value))
 }
@@ -222,7 +225,7 @@ pub(super) fn parse_publish_directive(directive: &PslDirective<'_>) -> Result<St
     match directive.arguments.as_slice() {
         [single] => {
             let value = single.as_ref();
-            validation::normalize_publish_spec(value)
+            pod_validation::normalize_publish_spec(value)
                 .ok_or_else(|| invalid_publish_error(value, 1, directive))
         }
         [first, second] => format_two_arg_publish(first.as_ref(), second.as_ref(), directive),
@@ -245,11 +248,10 @@ pub(super) fn parse_unique_image_directive(
     mark_seen(seen, SEEN_CONTAINER_IMAGE, directive)?;
     let value = parse_single_argument(directive)?;
     if !container_validation::is_valid_image_value(value) {
-        return Err(RecipeError::with_token(
-            RecipeErrorKind::InvalidImage,
-            directive.line,
-            value,
-        ));
+        return Err(
+            RecipeError::with_token(RecipeErrorKind::InvalidImage, directive.line, value)
+                .with_arg_index(1),
+        );
     }
     Ok(value.to_owned())
 }
@@ -267,7 +269,8 @@ pub(super) fn parse_unique_registry_directive(
             RecipeErrorKind::InvalidRegistry,
             directive.line,
             value,
-        ));
+        )
+        .with_arg_index(1));
     }
     Ok(value.to_owned())
 }
@@ -330,13 +333,13 @@ fn format_three_arg_publish(
     third: &str,
     directive: &PslDirective<'_>,
 ) -> Result<String, RecipeError> {
-    if !validation::is_valid_host_bind_spec(first) {
+    if !pod_validation::is_valid_host_bind_spec(first) {
         return Err(invalid_publish_error(first, 1, directive));
     }
-    if !validation::is_valid_port_or_range(second) {
+    if !pod_validation::is_valid_port_or_range(second) {
         return Err(invalid_publish_error(second, 2, directive));
     }
-    let Some(protocol) = validation::normalize_protocol(third) else {
+    let Some(protocol) = pod_validation::normalize_protocol(third) else {
         return Err(invalid_publish_error(third, 3, directive));
     };
     Ok(format!("{first}:{second}/{protocol}"))
@@ -349,39 +352,37 @@ fn format_two_arg_publish(
     directive: &PslDirective<'_>,
 ) -> Result<String, RecipeError> {
     if first.is_empty() {
-        return validation::normalize_publish_spec(second)
+        return pod_validation::normalize_publish_spec(second)
             .ok_or_else(|| invalid_publish_error(second, 2, directive));
     }
-    if let Some(protocol) = validation::normalize_protocol(second) {
-        if !validation::is_valid_publish_endpoint(first) {
+    if let Some(protocol) = pod_validation::normalize_protocol(second) {
+        if !pod_validation::is_valid_publish_endpoint(first) {
             return Err(invalid_publish_error(first, 1, directive));
         }
         return Ok(format!("{first}/{protocol}"));
     }
-    if !validation::is_valid_host_bind_spec(first) {
+    if !pod_validation::is_valid_host_bind_spec(first) {
         return Err(invalid_publish_error(first, 1, directive));
     }
-    if !validation::is_valid_port_or_range(second) {
+    if !pod_validation::is_valid_port_or_range(second) {
         return Err(invalid_publish_error(second, 2, directive));
     }
     Ok(format!("{first}:{second}"))
 }
 
-/// Builds an [`RecipeErrorKind::InvalidPublish`] error pinned to `arg_index` when `candidate` is non-empty.
+/// Builds an [`RecipeErrorKind::InvalidPublish`] error pinned to `arg_index`.
 #[must_use]
 fn invalid_publish_error(
     candidate: &str,
     arg_index: usize,
     directive: &PslDirective<'_>,
 ) -> RecipeError {
-    if candidate.is_empty() {
-        return RecipeError::with_token(
-            RecipeErrorKind::InvalidPublish,
-            directive.line,
-            directive.name,
-        );
-    }
-    RecipeError::with_token(RecipeErrorKind::InvalidPublish, directive.line, candidate)
+    let token = if candidate.is_empty() {
+        directive.name
+    } else {
+        candidate
+    };
+    RecipeError::with_token(RecipeErrorKind::InvalidPublish, directive.line, token)
         .with_arg_index(arg_index)
 }
 
@@ -399,19 +400,13 @@ fn invalid_volume_error(volume: &VolumeMount, directive: &PslDirective<'_>) -> R
     if !volume.container_dir.starts_with('/')
         || !path::is_valid_directory_path(&volume.container_dir)
     {
-        if volume.container_dir.is_empty() {
-            return RecipeError::with_token(
-                RecipeErrorKind::InvalidVolume,
-                directive.line,
-                directive.name,
-            );
-        }
-        return RecipeError::with_token(
-            RecipeErrorKind::InvalidVolume,
-            directive.line,
-            &volume.container_dir,
-        )
-        .with_arg_index(2);
+        let token = if volume.container_dir.is_empty() {
+            directive.name
+        } else {
+            &volume.container_dir
+        };
+        return RecipeError::with_token(RecipeErrorKind::InvalidVolume, directive.line, token)
+            .with_arg_index(2);
     }
     RecipeError::with_token(
         RecipeErrorKind::InvalidVolume,
@@ -453,7 +448,7 @@ fn parse_text_directive(
 ) -> Result<String, RecipeError> {
     let value = parse_single_argument(directive)?;
     if !string::is_valid_text(value) {
-        return Err(RecipeError::with_token(invalid_kind, directive.line, value));
+        return Err(RecipeError::with_token(invalid_kind, directive.line, value).with_arg_index(1));
     }
     Ok(value.to_owned())
 }
@@ -465,7 +460,7 @@ fn parse_token_directive(
 ) -> Result<String, RecipeError> {
     let value = parse_single_argument(directive)?;
     if !string::is_valid_token(value) {
-        return Err(RecipeError::with_token(invalid_kind, directive.line, value));
+        return Err(RecipeError::with_token(invalid_kind, directive.line, value).with_arg_index(1));
     }
     Ok(value.to_owned())
 }

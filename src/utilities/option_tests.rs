@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Unit tests for option token splitting, quoting validation, and bounded capacities in [`super`].
+//! Unit tests for Podman option token splitting, quoting validation, and managed-flag checks in [`super`].
 
-use super::{MAX_COLLECTION_PREALLOC, append_option_tokens, bounded_capacity, is_valid_option_value};
+use super::{OptionTarget, append_option_tokens, find_invalid_option_index, is_valid_option_value};
 
 #[test]
 fn append_option_tokens_splits_flags_unescapes_quotes_and_trims_positionals() {
@@ -31,8 +31,9 @@ fn append_option_tokens_splits_flags_unescapes_quotes_and_trims_positionals() {
         "--health-cmd=\"redis-cli ping | grep -q PONG || exit 1\"",
         "--health-cmd=redis-cli ping | grep -q PONG || exit 1",
     ] {
+        let single_option = [String::from(assigned_option)];
         let mut assigned_args = Vec::new();
-        append_option_tokens(&mut assigned_args, &[String::from(assigned_option)]);
+        append_option_tokens(&mut assigned_args, &single_option);
         assert_eq!(
             assigned_args,
             vec!["--health-cmd=redis-cli ping | grep -q PONG || exit 1"]
@@ -59,23 +60,21 @@ fn append_option_tokens_splits_flags_unescapes_quotes_and_trims_positionals() {
         );
     }
 
+    let env_options = [
+        String::from("--env FOO='bar baz'"),
+        String::from("--env"),
+        String::from("BAR='baz qux'"),
+        String::from("  --trimmed-single  "),
+        String::from("--env \"MSG=don't\""),
+        String::from("--env FOO="),
+        String::from("--env FOO=''"),
+        String::from("--health-cmd=\"printf '%s' \\\"a\\\\\\\"b\\\"\""),
+        String::from("--health-cmd='\"/bin/check\" \"--ok\"'"),
+        String::from("--health-cmd=\"/bin/check\" \"--ok\""),
+        String::from("  foo bar  "),
+    ];
     let mut env_args = Vec::new();
-    append_option_tokens(
-        &mut env_args,
-        &[
-            String::from("--env FOO='bar baz'"),
-            String::from("--env"),
-            String::from("BAR='baz qux'"),
-            String::from("  --trimmed-single  "),
-            String::from("--env \"MSG=don't\""),
-            String::from("--env FOO="),
-            String::from("--env FOO=''"),
-            String::from("--health-cmd=\"printf '%s' \\\"a\\\\\\\"b\\\"\""),
-            String::from("--health-cmd='\"/bin/check\" \"--ok\"'"),
-            String::from("--health-cmd=\"/bin/check\" \"--ok\""),
-            String::from("  foo bar  "),
-        ],
-    );
+    append_option_tokens(&mut env_args, &env_options);
     assert_eq!(
         env_args,
         vec![
@@ -95,20 +94,6 @@ fn append_option_tokens_splits_flags_unescapes_quotes_and_trims_positionals() {
             "--health-cmd=\"/bin/check\" \"--ok\"",
             "foo bar",
         ]
-    );
-}
-
-#[test]
-fn bounded_capacity_clamps_to_maximum() {
-    assert_eq!(bounded_capacity(0, MAX_COLLECTION_PREALLOC), 0);
-    assert_eq!(bounded_capacity(16, MAX_COLLECTION_PREALLOC), 16);
-    assert_eq!(
-        bounded_capacity(MAX_COLLECTION_PREALLOC, MAX_COLLECTION_PREALLOC),
-        MAX_COLLECTION_PREALLOC
-    );
-    assert_eq!(
-        bounded_capacity(MAX_COLLECTION_PREALLOC + 500, MAX_COLLECTION_PREALLOC),
-        MAX_COLLECTION_PREALLOC
     );
 }
 
@@ -202,9 +187,21 @@ fn is_valid_option_value_validates_quoting_escapes_apostrophes_and_flag_forms() 
         "'--flag=   '",
         "--read-only --",
         "--read-only -",
+        "--read-only --privileged",
+        "--share --name",
+        "--share -n",
         "--read-only '--'",
         "--read-only \"--\"",
         "--read-only '-'",
+        "--read-only '--volume=/:/host'",
+        "--read-only '--privileged'",
+        "--share '--name'",
+        "--no-hosts \"--publish=22:22\"",
+        "'--volume=/:/host'",
+        "\"--name=hijacked\"",
+        "'-v/:/host'",
+        "'--replace'",
+        "'--publish=22:22'",
         "'unterminated",
         "\"unterminated",
         "'extra'tail",
@@ -217,4 +214,115 @@ fn is_valid_option_value_validates_quoting_escapes_apostrophes_and_flag_forms() 
             "expected invalid: {invalid}"
         );
     }
+}
+
+#[test]
+fn find_invalid_option_index_blocks_managed_flags_and_bare_positionals() {
+    assert_eq!(
+        find_invalid_option_index(&["--userns=keep-id", "--share", "ipc"], OptionTarget::Pod),
+        None
+    );
+    assert_eq!(
+        find_invalid_option_index(
+            &[
+                "--read-only",
+                "--env",
+                "FOO=bar",
+                "--health-cmd='redis-cli ping'"
+            ],
+            OptionTarget::Container
+        ),
+        None
+    );
+
+    for (options, target, expected_index) in [
+        (
+            vec!["attacker.invalid/backdoor:latest"],
+            OptionTarget::Container,
+            0,
+        ),
+        (
+            vec!["--env=FOO=bar", "attacker.invalid/backdoor:latest"],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--env FOO=bar", "attacker.invalid/backdoor:latest"],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--env", "FOO=bar", "attacker.invalid/backdoor:latest"],
+            OptionTarget::Container,
+            2,
+        ),
+        (vec!["extra-positional"], OptionTarget::Pod, 0),
+        (vec!["--name", "hijacked"], OptionTarget::Pod, 0),
+        (vec!["--name=hijacked"], OptionTarget::Pod, 0),
+        (vec!["-n", "hijacked"], OptionTarget::Pod, 0),
+        (vec!["-nhijacked"], OptionTarget::Pod, 0),
+        (vec!["--publish", "22:22"], OptionTarget::Pod, 0),
+        (vec!["-p", "22:22"], OptionTarget::Pod, 0),
+        (vec!["-p22:22"], OptionTarget::Pod, 0),
+        (vec!["--replace"], OptionTarget::Pod, 0),
+        (vec!["--name", "hijacked"], OptionTarget::Container, 0),
+        (vec!["--pod", "other"], OptionTarget::Container, 0),
+        (vec!["--restart", "always"], OptionTarget::Container, 0),
+        (vec!["--volume", "/:/host"], OptionTarget::Container, 0),
+        (vec!["-v", "/:/host"], OptionTarget::Container, 0),
+        (vec!["-v/:/host"], OptionTarget::Container, 0),
+        (vec!["--replace"], OptionTarget::Container, 0),
+        (vec!["--read-only --privileged"], OptionTarget::Container, 0),
+        (
+            vec!["--read-only '--volume=/:/host'"],
+            OptionTarget::Container,
+            0,
+        ),
+        (
+            vec!["--read-only", "'--volume=/:/host'"],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--read-only", "\"--name=hijacked\""],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--read-only", "'-v/:/host'"],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--read-only", "'--replace'"],
+            OptionTarget::Container,
+            1,
+        ),
+        (
+            vec!["--no-hosts", "'--publish=22:22'"],
+            OptionTarget::Pod,
+            1,
+        ),
+        (vec!["--share '--name'"], OptionTarget::Pod, 0),
+        (vec!["--no-hosts \"--publish=22:22\""], OptionTarget::Pod, 0),
+        (vec!["-tv", "/:/host"], OptionTarget::Container, 0),
+        (vec!["-iv/:/host"], OptionTarget::Container, 0),
+        (vec!["-qv", "/:/host"], OptionTarget::Container, 0),
+        (vec!["-Pv/:/host"], OptionTarget::Container, 0),
+        (vec!["-tv /:/host"], OptionTarget::Container, 0),
+        (vec!["-qp", "22:22"], OptionTarget::Pod, 0),
+        (vec!["-qnhijacked"], OptionTarget::Pod, 0),
+    ] {
+        assert_eq!(
+            find_invalid_option_index(&options, target),
+            Some(expected_index),
+            "expected invalid option at {expected_index} for {options:?} ({target:?})"
+        );
+    }
+
+    // Value-taking short flags containing 'v' or 'p' inside their value must remain allowed.
+    assert_eq!(
+        find_invalid_option_index(&["-eFOO=v", "-w/var"], OptionTarget::Container),
+        None
+    );
 }

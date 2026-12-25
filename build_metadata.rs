@@ -23,6 +23,15 @@ const GIT_HEAD_AND_PATH_ARGS: [&str; 11] = [
     "--short",
     "HEAD",
 ];
+/// Ambient Git environment override variables cleared so queries always resolve `working_dir`.
+const GIT_OVERRIDE_ENV_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
 /// Arguments for resolving all tracked Git metadata paths in one `git rev-parse` invocation.
 const GIT_PATH_REV_PARSE_ARGS: [&str; 9] = [
     "rev-parse",
@@ -37,6 +46,19 @@ const GIT_PATH_REV_PARSE_ARGS: [&str; 9] = [
 ];
 /// Number of Git metadata paths tracked for Cargo rerun directives.
 const GIT_RERUN_TARGET_COUNT: usize = 4;
+/// Arguments for checking uncommitted, deleted, or untracked build inputs regardless of user `status.showUntrackedFiles` settings.
+const GIT_STATUS_ARGS: [&str; 10] = [
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--",
+    "Cargo.toml",
+    "build.rs",
+    "build_metadata.rs",
+    "pods.conf",
+    "recipe.pod",
+    "src",
+];
 /// Repository source and embedded template paths tracked inside Git checkouts so unstaged edits refresh `.dev` metadata.
 const WORKTREE_RERUN_TARGETS: [&str; 4] = ["Cargo.toml", "pods.conf", "recipe.pod", "src"];
 
@@ -109,6 +131,12 @@ pub(crate) fn write_version_metadata<W: Write>(
     package_version: &str,
     writer: &mut W,
 ) -> io::Result<()> {
+    if package_version.contains(['\r', '\n', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "package version must not contain newlines or NUL bytes",
+        ));
+    }
     let commit_count = query_git_commit_count(working_dir);
     let (commit_hash, git_paths) = if commit_count.is_some() {
         query_git_head_and_paths(working_dir)
@@ -170,13 +198,19 @@ fn collect_git_rerun_paths(working_dir: &Path) -> Vec<String> {
     let Some(output) = run_git_stdout(working_dir, &GIT_PATH_REV_PARSE_ARGS) else {
         return Vec::new();
     };
-    collect_existing_git_paths(working_dir, output.lines())
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() != GIT_RERUN_TARGET_COUNT {
+        return Vec::new();
+    }
+    collect_existing_git_paths(working_dir, lines)
 }
 
-/// Returns whether the Git working tree at `working_dir` has uncommitted or untracked changes.
+/// Returns whether the watched build inputs under `working_dir` have uncommitted or untracked changes, failing closed to [`WorktreeState::Dirty`] on query error.
 fn detect_worktree_state(working_dir: &Path) -> WorktreeState {
-    let is_dirty = run_git_stdout(working_dir, &["status", "--porcelain"])
-        .is_some_and(|output| !output.trim().is_empty());
+    let Some(stdout_bytes) = run_git_stdout_bytes(working_dir, &GIT_STATUS_ARGS) else {
+        return WorktreeState::Dirty;
+    };
+    let is_dirty = stdout_bytes.iter().any(|byte| !byte.is_ascii_whitespace());
     if is_dirty {
         WorktreeState::Dirty
     } else {
@@ -195,25 +229,32 @@ fn query_git_head_and_paths(working_dir: &Path) -> (Option<String>, Vec<String>)
     let Some(output) = run_git_stdout(working_dir, &GIT_HEAD_AND_PATH_ARGS) else {
         return (None, collect_git_rerun_paths(working_dir));
     };
-    let mut lines = output.lines();
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() != GIT_RERUN_TARGET_COUNT + 1 {
+        return (None, Vec::new());
+    }
     let paths =
-        collect_existing_git_paths(working_dir, lines.by_ref().take(GIT_RERUN_TARGET_COUNT));
-    let commit_hash = lines
-        .next()
-        .and_then(parse_git_commit_hash)
-        .map(str::to_owned);
+        collect_existing_git_paths(working_dir, lines[..GIT_RERUN_TARGET_COUNT].iter().copied());
+    let commit_hash = parse_git_commit_hash(lines[GIT_RERUN_TARGET_COUNT]).map(str::to_owned);
     (commit_hash, paths)
 }
 
-/// Executes `git` with `arguments` in `working_dir` and returns UTF-8 stdout on zero exit status.
+/// Executes `git` with `arguments` in `working_dir` (isolated from ambient `GIT_*` overrides) and returns UTF-8 stdout on zero exit status.
 fn run_git_stdout(working_dir: &Path, arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(working_dir)
-        .args(arguments)
-        .output()
-        .ok()?;
+    let bytes = run_git_stdout_bytes(working_dir, arguments)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Executes `git` with `arguments` in `working_dir` (isolated from ambient `GIT_*` overrides) and returns raw stdout bytes on zero exit status.
+fn run_git_stdout_bytes(working_dir: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.current_dir(working_dir).args(arguments);
+    for variable in GIT_OVERRIDE_ENV_VARS {
+        command.env_remove(variable);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    Some(output.stdout)
 }

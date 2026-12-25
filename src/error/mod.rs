@@ -7,7 +7,6 @@ mod cli;
 mod config;
 mod diagnostic;
 mod psl;
-mod quote_scan;
 mod recipe;
 mod span;
 
@@ -17,12 +16,9 @@ use std::io;
 
 pub use self::cli::{CliError, CliErrorKind};
 pub use self::config::{ConfigError, ConfigErrorKind};
-pub use self::diagnostic::{DiagnosticError, build_caret_annotation};
+pub use self::diagnostic::DiagnosticError;
 pub use self::psl::{PslError, PslErrorKind};
 pub use self::recipe::{RecipeError, RecipeErrorKind};
-
-/// Maximum byte length stored or formatted for an offending CLI argument, PSL token, or line snippet.
-pub const MAX_ERROR_TOKEN_BYTES: usize = 256;
 
 /// Top-level error type encompassing all failure modes in Podoxide.
 #[derive(Debug)]
@@ -43,7 +39,7 @@ impl PodError {
             Self::Config(error) => error.diagnostic.as_deref(),
             Self::Psl(error) => error.diagnostic.as_deref(),
             Self::Recipe(error) => error.diagnostic.as_deref(),
-            _ => None,
+            Self::Cli(_) | Self::Io(_) | Self::System(_) => None,
         }
     }
 }
@@ -140,9 +136,10 @@ mod tests {
     use std::error::Error;
     use std::io;
 
+    use crate::utilities::string::MAX_ERROR_TOKEN_BYTES;
     use super::{
-        CliError, CliErrorKind, ConfigError, ConfigErrorKind, MAX_ERROR_TOKEN_BYTES, PodError,
-        PslError, PslErrorKind, RecipeError, RecipeErrorKind, SystemError,
+        CliError, CliErrorKind, ConfigError, ConfigErrorKind, PodError, PslError, PslErrorKind,
+        RecipeError, RecipeErrorKind, SystemError,
     };
 
     #[test]
